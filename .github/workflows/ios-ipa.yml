@@ -1,0 +1,135 @@
+
+name: Build AndroidBoxManager IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - "**.swift"
+      - "**.xcodeproj/**"
+      - "**.xcworkspace/**"
+      - "**.plist"
+      - "Package.swift"
+      - ".github/workflows/ios-ipa.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build unsigned iOS IPA
+    runs-on: macos-15
+    timeout-minutes: 45
+
+    env:
+      SCHEME: MyApp
+      CONFIGURATION: Release
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Check Xcode
+        run: |
+          xcodebuild -version
+          xcodebuild -showsdks
+
+      - name: Find project
+        id: project
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          WORKSPACE=$(find . -name "*.xcworkspace" \
+            -not -path "*/Pods/*" | head -n 1)
+
+          PROJECT=$(find . -name "*.xcodeproj" \
+            -not -path "*/Pods/*" | head -n 1)
+
+          if [[ -n "$WORKSPACE" ]]; then
+            echo "kind=workspace" >> "$GITHUB_OUTPUT"
+            echo "path=$WORKSPACE" >> "$GITHUB_OUTPUT"
+          elif [[ -n "$PROJECT" ]]; then
+            echo "kind=project" >> "$GITHUB_OUTPUT"
+            echo "path=$PROJECT" >> "$GITHUB_OUTPUT"
+          else
+            echo "Không tìm thấy Xcode project"
+            exit 1
+          fi
+
+      - name: Resolve packages
+        shell: bash
+        run: |
+          if [[ "${{ steps.project.outputs.kind }}" == "workspace" ]]; then
+            xcodebuild -resolvePackageDependencies \
+              -workspace "${{ steps.project.outputs.path }}" \
+              -scheme "$SCHEME"
+          else
+            xcodebuild -resolvePackageDependencies \
+              -project "${{ steps.project.outputs.path }}" \
+              -scheme "$SCHEME"
+          fi
+
+      - name: Build iOS application
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          COMMON_ARGS=(
+            -scheme "$SCHEME"
+            -configuration "$CONFIGURATION"
+            -sdk iphoneos
+            -destination "generic/platform=iOS"
+            -derivedDataPath "$RUNNER_TEMP/DerivedData"
+            CODE_SIGNING_ALLOWED=NO
+            CODE_SIGNING_REQUIRED=NO
+            CODE_SIGNING_IDENTITY=""
+            DEVELOPMENT_TEAM=""
+          )
+
+          if [[ "${{ steps.project.outputs.kind }}" == "workspace" ]]; then
+            xcodebuild \
+              -workspace "${{ steps.project.outputs.path }}" \
+              "${COMMON_ARGS[@]}" build
+          else
+            xcodebuild \
+              -project "${{ steps.project.outputs.path }}" \
+              "${COMMON_ARGS[@]}" build
+          fi
+
+      - name: Package IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APP_DIR="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos"
+
+          APP=$(find "$APP_DIR" -maxdepth 1 \
+            -name "*.app" -type d | head -n 1)
+
+          if [[ -z "$APP" ]]; then
+            echo "Không tìm thấy file .app"
+            exit 1
+          fi
+
+          mkdir -p "$RUNNER_TEMP/Payload"
+
+          cp -R "$APP" "$RUNNER_TEMP/Payload/"
+
+          mkdir -p output
+
+          ditto -c -k --sequesterRsrc --keepParent \
+            "$RUNNER_TEMP/Payload" \
+            "output/AndroidBoxManager-unsigned.ipa"
+
+          shasum -a 256 output/AndroidBoxManager-unsigned.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: AndroidBoxManager-unsigned-IPA
+          path: output/AndroidBoxManager-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14
