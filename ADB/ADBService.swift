@@ -12,6 +12,12 @@ struct BoxHealthInfo {
     var checkedAt: Date = .now
 }
 
+struct LauncherOption: Identifiable, Equatable {
+    var id: String { component }
+    let component: String
+    let packageName: String
+}
+
 @MainActor
 final class ADBService: ObservableObject {
     @Published private(set) var connectedBox: AndroidBox?
@@ -154,7 +160,18 @@ final class ADBService: ObservableObject {
     @Published private(set) var isInstallingAPK = false
     @Published private(set) var apkProgressText = ""
     @Published private(set) var installedApps: [String] = []
+    @Published private(set) var systemApps: [String] = []
     @Published private(set) var isLoadingApps = false
+    @Published private(set) var launcherOptions: [LauncherOption] = []
+    @Published private(set) var currentLauncher: String = ""
+    @Published private(set) var isLoadingLaunchers = false
+    @Published private(set) var isSyncingTime = false
+
+    static let defaultLauncherPackages = [
+        "com.android.launcher",
+        "com.oranth.tvlauncher",
+        "com.oranth.launcher"
+    ]
 
     /// Cố gắng lấy địa chỉ MAC mặc định (ưu tiên eth0 -> ro.boot.mac -> wlan0 -> ip link)
     func fetchMACAddress() async -> String? {
@@ -314,8 +331,11 @@ final class ADBService: ObservableObject {
         }
     }
 
-    func fetchInstalledApps() async {
-        guard let box = connectedBox else { return }
+    @discardableResult
+    func fetchInstalledApps() async -> (Bool, String) {
+        guard let box = connectedBox else {
+            return (false, "Hãy kết nối ADB trước khi tải danh sách ứng dụng.")
+        }
         isLoadingApps = true
         defer { isLoadingApps = false }
 
@@ -328,35 +348,320 @@ final class ADBService: ObservableObject {
                 client = fresh
                 activeClient = fresh
             }
-            let out = try await activeClient.executeShell("pm list packages -3", timeout: 12)
-            let list = out.components(separatedBy: .newlines)
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { $0.hasPrefix("package:") }
-                .map { String($0.dropFirst(8)) }
-                .sorted()
-            installedApps = list
-            log(.info, "Đã tải \(list.count) ứng dụng người dùng trên Box.")
+            let userOut = try await activeClient.executeShell("pm list packages -3", timeout: 12)
+            let sysOut = try await activeClient.executeShell("pm list packages -s", timeout: 15)
+
+            func parsePackages(_ raw: String) -> [String] {
+                raw.components(separatedBy: .newlines)
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { $0.hasPrefix("package:") }
+                    .map { String($0.dropFirst(8)).trimmingCharacters(in: .whitespaces) }
+                    .filter { !$0.isEmpty }
+                    .sorted()
+            }
+
+            let userList = parsePackages(userOut)
+            let sysList = parsePackages(sysOut)
+            installedApps = userList
+            systemApps = sysList
+            let msg = "Đã tải \(userList.count) ứng dụng cài đặt & \(sysList.count) ứng dụng hệ thống."
+            log(.info, msg)
+            return (true, msg)
         } catch {
-            log(.error, "Lỗi tải danh sách app: \(error.localizedDescription)")
+            let msg = "Lỗi tải danh sách ứng dụng: \(error.localizedDescription)"
+            log(.error, msg)
+            return (false, msg)
         }
     }
 
-    func openApp(_ pkg: String) async {
-        await runRawShell("monkey -p \(pkg) -c android.intent.category.LAUNCHER 1", recordHistory: false)
+    func openApp(_ pkg: String) async -> (Bool, String) {
+        guard let res = await runRawShell("monkey -p \(pkg) -c android.intent.category.LAUNCHER 1", recordHistory: false) else {
+            return (false, "Không thể mở \(pkg). Hãy kiểm tra kết nối ADB.")
+        }
+        let out = res.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        if out.localizedCaseInsensitiveContains("No activities found") || out.localizedCaseInsensitiveContains("Error") {
+            return (false, "Không tìm thấy màn hình khởi chạy cho \(pkg).")
+        }
+        return (res.succeeded, res.succeeded ? "Đã gửi lệnh mở ứng dụng \(pkg)." : (out.isEmpty ? "Mở ứng dụng thất bại." : out))
     }
 
-    func forceStopApp(_ pkg: String) async {
-        await runRawShell("am force-stop \(pkg)", recordHistory: false)
+    func forceStopApp(_ pkg: String) async -> (Bool, String) {
+        guard let res = await runRawShell("am force-stop \(pkg)", recordHistory: false) else {
+            return (false, "Không thể ép dừng \(pkg). Hãy kiểm tra kết nối ADB.")
+        }
+        let out = res.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (res.succeeded, res.succeeded ? "Đã ép dừng ứng dụng \(pkg)." : (out.isEmpty ? "Ép dừng thất bại." : out))
     }
 
-    func clearAppData(_ pkg: String) async {
-        await runRawShell("pm clear \(pkg)", recordHistory: false)
+    func clearAppData(_ pkg: String) async -> (Bool, String) {
+        guard let res = await runRawShell("pm clear \(pkg)", recordHistory: false) else {
+            return (false, "Không thể xoá dữ liệu \(pkg). Hãy kiểm tra kết nối ADB.")
+        }
+        let out = res.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ok = res.succeeded && out.localizedCaseInsensitiveContains("Success")
+        if ok {
+            return (true, "Đã xoá toàn bộ dữ liệu của \(pkg).")
+        }
+        return (false, out.isEmpty ? "Xoá dữ liệu \(pkg) thất bại." : "Xoá dữ liệu \(pkg) thất bại: \(out)")
     }
 
-    func uninstallApp(_ pkg: String) async {
-        let res = await runRawShell("pm uninstall \(pkg)", recordHistory: false)
-        if res?.succeeded == true {
+    func uninstallApp(_ pkg: String) async -> (Bool, String) {
+        guard let res = await runRawShell("pm uninstall \(pkg)", recordHistory: false) else {
+            return (false, "Không thể gỡ \(pkg). Hãy kiểm tra kết nối ADB.")
+        }
+        let out = res.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ok = res.succeeded && out.localizedCaseInsensitiveContains("Success")
+        if ok {
             installedApps.removeAll { $0 == pkg }
+            systemApps.removeAll { $0 == pkg }
+            return (true, "Đã gỡ cài đặt ứng dụng \(pkg).")
+        }
+        return (false, out.isEmpty ? "Gỡ \(pkg) thất bại." : "Gỡ \(pkg) thất bại: \(out)")
+    }
+
+    func syncTimeFromDevice() async -> (Bool, String) {
+        guard let box = connectedBox else {
+            return (false, "Hãy kết nối ADB trước khi đồng bộ thời gian.")
+        }
+        isSyncingTime = true
+        defer { isSyncingTime = false }
+
+        let now = Date()
+        let tzId = TimeZone.current.identifier
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.timeZone = TimeZone.current
+        fmt.dateFormat = "MMddHHmmyyyy.ss"
+        let androidDate = fmt.string(from: now)
+
+        let displayFmt = DateFormatter()
+        displayFmt.dateFormat = "HH:mm:ss dd/MM/yyyy"
+        let displayTime = displayFmt.string(from: now)
+
+        do {
+            let activeClient: DirectADBClient
+            if let existing = client, existing.isConnected {
+                activeClient = existing
+            } else {
+                let fresh = try await makeClient(host: box.host, port: box.port, timeout: 10)
+                client = fresh
+                activeClient = fresh
+            }
+            let cmd = "settings put global auto_time 0; settings put global auto_time_zone 0; setprop persist.sys.timezone \(tzId); date \(androidDate) 2>/dev/null || date -s \"\(displayTime)\" 2>/dev/null; am broadcast -a android.intent.action.TIME_SET 2>/dev/null || true; date"
+            log(.command, "Đồng bộ giờ: \(displayTime) (\(tzId))", command: cmd)
+            let out = try await activeClient.executeShell(cmd, timeout: 12)
+            let lastLine = out.components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .last(where: { !$0.isEmpty }) ?? displayTime
+            let msg = "Đã đồng bộ múi giờ \(tzId) và thời gian.\nGiờ trên Box: \(lastLine)"
+            log(.output, msg)
+            return (true, msg)
+        } catch {
+            let msg = "Đồng bộ thời gian thất bại: \(error.localizedDescription)"
+            log(.error, msg)
+            return (false, msg)
+        }
+    }
+
+    func installMultipleAPKs(items: [(name: String, data: Data)]) async -> (okCount: Int, failCount: Int, summary: String) {
+        guard !items.isEmpty else {
+            return (0, 0, "Chưa chọn file APK nào.")
+        }
+        guard let box = connectedBox else {
+            return (0, items.count, "Hãy kết nối ADB trước khi cài APK.")
+        }
+        isInstallingAPK = true
+        defer {
+            isInstallingAPK = false
+            apkProgressText = ""
+        }
+
+        var okCount = 0
+        var failCount = 0
+        var lines: [String] = []
+
+        do {
+            let activeClient: DirectADBClient
+            if let existing = client, existing.isConnected {
+                activeClient = existing
+            } else {
+                let fresh = try await makeClient(host: box.host, port: box.port, timeout: 15)
+                client = fresh
+                activeClient = fresh
+            }
+
+            for (idx, item) in items.enumerated() {
+                let remotePath = "/data/local/tmp/adbbox_install_\(idx).apk"
+                apkProgressText = "Đang đẩy (\(idx + 1)/\(items.count)): \(item.name)…"
+                log(.info, "Đẩy APK (\(idx + 1)/\(items.count)): \(item.name) (\(item.data.count / 1024) KB)")
+                do {
+                    try await activeClient.pushFile(data: item.data, remotePath: remotePath)
+                    apkProgressText = "Đang cài (\(idx + 1)/\(items.count)): \(item.name)…"
+                    let out = try await activeClient.executeShell("pm install -r -d \(remotePath)", timeout: 90)
+                    _ = try? await activeClient.executeShell("rm -f \(remotePath)", timeout: 5)
+                    let trimmed = out.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if trimmed.localizedCaseInsensitiveContains("Success") {
+                        okCount += 1
+                        lines.append("✓ \(item.name)")
+                        log(.output, "Cài APK thành công: \(item.name)")
+                    } else {
+                        failCount += 1
+                        lines.append("✗ \(item.name): \(trimmed.isEmpty ? "Thất bại" : trimmed)")
+                        log(.error, "Cài APK thất bại (\(item.name)): \(trimmed)")
+                    }
+                } catch {
+                    failCount += 1
+                    lines.append("✗ \(item.name): \(error.localizedDescription)")
+                    log(.error, "Lỗi cài APK (\(item.name)): \(error.localizedDescription)")
+                }
+            }
+        } catch {
+            return (0, items.count, "Không kết nối được Box: \(error.localizedDescription)")
+        }
+
+        let header = "Thành công \(okCount)/\(items.count) APK" + (failCount > 0 ? " (thất bại \(failCount))" : "")
+        let summary = ([header] + lines).joined(separator: "\n")
+        return (okCount, failCount, summary)
+    }
+
+    @discardableResult
+    func fetchLaunchers() async -> (Bool, String) {
+        guard let box = connectedBox else {
+            return (false, "Hãy kết nối ADB trước khi quét Launcher.")
+        }
+        isLoadingLaunchers = true
+        defer { isLoadingLaunchers = false }
+
+        do {
+            let activeClient: DirectADBClient
+            if let existing = client, existing.isConnected {
+                activeClient = existing
+            } else {
+                let fresh = try await makeClient(host: box.host, port: box.port, timeout: 10)
+                client = fresh
+                activeClient = fresh
+            }
+
+            let curOut = (try? await activeClient.executeShell("cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME", timeout: 8)) ?? ""
+            let curComp = curOut.components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .last(where: { $0.contains("/") && !$0.contains(" ") }) ?? ""
+            currentLauncher = curComp
+
+            var rawList = (try? await activeClient.executeShell("pm query-activities --brief -a android.intent.action.MAIN -c android.intent.category.HOME", timeout: 12)) ?? ""
+            if !rawList.contains("/") {
+                rawList = (try? await activeClient.executeShell("cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.HOME", timeout: 12)) ?? ""
+            }
+
+            var seen = Set<String>()
+            var options: [LauncherOption] = []
+            for line in rawList.components(separatedBy: .newlines) {
+                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard trimmed.contains("/"), !trimmed.contains(" "), !trimmed.hasPrefix("priority="), !trimmed.hasPrefix("name=") else { continue }
+                let pkg = String(trimmed.split(separator: "/").first ?? "")
+                guard !pkg.isEmpty, !seen.contains(trimmed) else { continue }
+                seen.insert(trimmed)
+                options.append(LauncherOption(component: trimmed, packageName: pkg))
+            }
+
+            // Bổ sung gợi ý các launcher phổ biến nếu chưa nằm trong danh sách
+            let fallbackHints = ["com.stv.hotel/.MainActivity"]
+            for hint in fallbackHints where !seen.contains(hint) {
+                let pkg = String(hint.split(separator: "/").first ?? "")
+                let check = (try? await activeClient.executeShell("pm path \(pkg)", timeout: 5)) ?? ""
+                if check.contains("package:") {
+                    seen.insert(hint)
+                    options.append(LauncherOption(component: hint, packageName: pkg))
+                }
+            }
+
+            options.sort { $0.component < $1.component }
+            launcherOptions = options
+            let msg = "Tìm thấy \(options.count) ứng dụng có Launcher."
+            log(.info, msg)
+            return (true, msg)
+        } catch {
+            let msg = "Lỗi quét Launcher: \(error.localizedDescription)"
+            log(.error, msg)
+            return (false, msg)
+        }
+    }
+
+    func setDefaultLauncher(component: String, disableDefaults: Bool) async -> (Bool, String) {
+        guard let box = connectedBox else {
+            return (false, "Hãy kết nối ADB trước khi đổi Launcher.")
+        }
+        let targetPkg = String(component.split(separator: "/").first ?? "")
+        var commands: [String] = []
+        if disableDefaults {
+            for pkg in Self.defaultLauncherPackages where pkg != targetPkg {
+                commands.append("pm disable-user --user 0 \(pkg)")
+            }
+        }
+        commands.append("cmd package set-home-activity \(component)")
+
+        do {
+            let activeClient: DirectADBClient
+            if let existing = client, existing.isConnected {
+                activeClient = existing
+            } else {
+                let fresh = try await makeClient(host: box.host, port: box.port, timeout: 10)
+                client = fresh
+                activeClient = fresh
+            }
+
+            var reportLines: [String] = []
+            var setHomeOK = false
+            for cmd in commands {
+                log(.command, "adb shell \(cmd)", command: cmd)
+                let out = (try? await activeClient.executeShell(cmd, timeout: 10)) ?? ""
+                let trimmed = out.trimmingCharacters(in: .whitespacesAndNewlines)
+                if cmd.hasPrefix("cmd package set-home-activity") {
+                    let failed = trimmed.localizedCaseInsensitiveContains("error") || trimmed.localizedCaseInsensitiveContains("exception") || trimmed.localizedCaseInsensitiveContains("unknown")
+                    setHomeOK = !failed
+                    reportLines.append("\(setHomeOK ? "✓" : "✗") \(cmd)" + (trimmed.isEmpty ? "" : " → \(trimmed)"))
+                } else {
+                    reportLines.append("• \(cmd)" + (trimmed.isEmpty ? "" : " → \(trimmed)"))
+                }
+            }
+            if setHomeOK {
+                currentLauncher = component
+                log(.output, "Đã đặt Launcher mặc định: \(component)")
+                return (true, "Đã đặt Launcher mặc định: \(component)\n\n" + reportLines.joined(separator: "\n"))
+            }
+            log(.error, "Đặt Launcher thất bại: \(component)")
+            return (false, "Không đặt được Launcher \(component)\n\n" + reportLines.joined(separator: "\n"))
+        } catch {
+            let msg = "Lỗi đổi Launcher: \(error.localizedDescription)"
+            log(.error, msg)
+            return (false, msg)
+        }
+    }
+
+    func enableDefaultLaunchers() async -> (Bool, String) {
+        guard let box = connectedBox else {
+            return (false, "Hãy kết nối ADB trước.")
+        }
+        do {
+            let activeClient: DirectADBClient
+            if let existing = client, existing.isConnected {
+                activeClient = existing
+            } else {
+                let fresh = try await makeClient(host: box.host, port: box.port, timeout: 10)
+                client = fresh
+                activeClient = fresh
+            }
+            var lines: [String] = []
+            for pkg in Self.defaultLauncherPackages {
+                let cmd = "pm enable \(pkg)"
+                let out = (try? await activeClient.executeShell(cmd, timeout: 8)) ?? ""
+                let trimmed = out.trimmingCharacters(in: .whitespacesAndNewlines)
+                lines.append("• \(cmd)" + (trimmed.isEmpty ? "" : " → \(trimmed)"))
+            }
+            log(.info, "Đã gửi lệnh bật lại các Launcher gốc.")
+            return (true, lines.joined(separator: "\n"))
+        } catch {
+            return (false, error.localizedDescription)
         }
     }
 

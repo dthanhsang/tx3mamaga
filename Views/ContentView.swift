@@ -6,7 +6,6 @@ import UniformTypeIdentifiers
 private enum DockTab: String, CaseIterable, Identifiable {
     case connect = "Kết nối"
     case command = "Lệnh"
-    case remote = "Remote"
     case install = "Lắp đặt"
     case backup = "Sao lưu"
     case about = "Giới thiệu"
@@ -17,7 +16,6 @@ private enum DockTab: String, CaseIterable, Identifiable {
         switch self {
         case .connect: return "wifi"
         case .command: return "terminal.fill"
-        case .remote: return "display"
         case .install: return "wrench.and.screwdriver.fill"
         case .backup: return "externaldrive.fill"
         case .about: return "info.circle.fill"
@@ -32,6 +30,44 @@ private enum CommandSubTab: String, CaseIterable, Identifiable {
     case logs = "LogADB"
 
     var id: String { rawValue }
+}
+
+private enum AppListCategory: String, CaseIterable, Identifiable {
+    case user = "Cài đặt"
+    case system = "Hệ thống"
+
+    var id: String { rawValue }
+}
+
+private enum ToastStyle {
+    case success
+    case error
+    case warning
+    case info
+
+    var color: Color {
+        switch self {
+        case .success: return FBTheme.green
+        case .error: return FBTheme.red
+        case .warning: return FBTheme.amber
+        case .info: return FBTheme.blue
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .success: return "checkmark.circle.fill"
+        case .error: return "xmark.octagon.fill"
+        case .warning: return "exclamationmark.triangle.fill"
+        case .info: return "info.circle.fill"
+        }
+    }
+}
+
+private struct ToastBanner: Identifiable, Equatable {
+    let id = UUID()
+    let message: String
+    let style: ToastStyle
 }
 
 private enum InstallSubTab: String, CaseIterable, Identifiable {
@@ -162,7 +198,13 @@ struct ContentView: View {
     @State private var searchText = ""
 
     @State private var commandText = "getprop ro.product.model"
-    @State private var activeRemoteBox: AndroidBox?
+    @State private var appListCategory: AppListCategory = .user
+    @State private var toastItem: ToastBanner?
+    @State private var toastTask: Task<Void, Never>?
+    @State private var pendingClearPkg: String?
+    @State private var pendingUninstallPkg: String?
+    @State private var pendingLauncher: LauncherOption?
+    @State private var disableDefaultLaunchersOnSwitch = true
 
     // State cho mục Lắp đặt Box
     @State private var installAddress = ""
@@ -302,8 +344,6 @@ struct ContentView: View {
                             connectTabContent
                         case .command:
                             commandTabContent
-                        case .remote:
-                            remoteTabContent
                         case .install:
                             installTabContent
                         case .backup:
@@ -322,7 +362,19 @@ struct ContentView: View {
             }
 
             bottomDock
+
+            if let toast = toastItem {
+                VStack {
+                    toastBannerView(toast)
+                    Spacer()
+                }
+                .padding(.top, 56)
+                .padding(.horizontal, 14)
+                .transition(.move(edge: .top).combined(with: .opacity))
+                .zIndex(99)
+            }
         }
+        .animation(.spring(response: 0.3, dampingFraction: 0.85), value: toastItem)
         .ignoresSafeArea(.container, edges: .bottom)
         .preferredColorScheme(isDarkMode ? .dark : .light)
         .onAppear {
@@ -345,7 +397,7 @@ struct ContentView: View {
             TextField("Tên gợi nhớ", text: $renameText)
             Button("Hủy", role: .cancel) { renamingBox = nil }
             Button("Lưu") {
-                if let box = renamingBox { store.rename(box, to: renameText) }
+                if let box = renamingBox { store.rename(box, to: renameText); showToast("Đã đổi tên thiết bị thành \(renameText)") }
                 renamingBox = nil
             }
         }
@@ -356,7 +408,7 @@ struct ContentView: View {
             TextField("VD: Phòng khách tầng 1", text: $noteText)
             Button("Hủy", role: .cancel) { notingBox = nil }
             Button("Lưu") {
-                if let box = notingBox { store.updateNote(box, note: noteText) }
+                if let box = notingBox { store.updateNote(box, note: noteText); showToast("Đã lưu ghi chú cho Box") }
                 notingBox = nil
             }
         }
@@ -369,6 +421,7 @@ struct ContentView: View {
             }
             Button("Lưu") {
                 store.addMacro(title: newMacroTitle, command: newMacroCommand)
+                showToast("Đã thêm phím tắt \(newMacroTitle)")
                 newMacroTitle = ""
                 newMacroCommand = ""
             }
@@ -398,10 +451,60 @@ struct ContentView: View {
                 handlePickedMACImage(image)
             }
         }
-        .fullScreenCover(item: $activeRemoteBox) { box in
-            RemoteScreenView(box: box) {
-                activeRemoteBox = nil
+        .alert("Xác nhận xoá dữ liệu ứng dụng", isPresented: Binding(
+            get: { pendingClearPkg != nil },
+            set: { if !$0 { pendingClearPkg = nil } }
+        )) {
+            Button("Hủy", role: .cancel) { pendingClearPkg = nil }
+            Button("Xoá dữ liệu", role: .destructive) {
+                if let pkg = pendingClearPkg {
+                    pendingClearPkg = nil
+                    Task {
+                        let (ok, msg) = await adb.clearAppData(pkg)
+                        showNotice(ok ? "Xoá dữ liệu thành công" : "Xoá dữ liệu thất bại", msg, style: ok ? .success : .error)
+                    }
+                }
             }
+        } message: {
+            Text("Toàn bộ dữ liệu và tài khoản đã đăng nhập trong \(pendingClearPkg ?? "") sẽ bị xoá sạch.")
+        }
+        .alert("Xác nhận gỡ ứng dụng", isPresented: Binding(
+            get: { pendingUninstallPkg != nil },
+            set: { if !$0 { pendingUninstallPkg = nil } }
+        )) {
+            Button("Hủy", role: .cancel) { pendingUninstallPkg = nil }
+            Button("Gỡ cài đặt", role: .destructive) {
+                if let pkg = pendingUninstallPkg {
+                    pendingUninstallPkg = nil
+                    Task {
+                        let (ok, msg) = await adb.uninstallApp(pkg)
+                        showNotice(ok ? "Gỡ ứng dụng thành công" : "Gỡ ứng dụng thất bại", msg, style: ok ? .success : .error)
+                    }
+                }
+            }
+        } message: {
+            Text("Bạn có chắc muốn gỡ cài đặt \(pendingUninstallPkg ?? "") khỏi Android Box?")
+        }
+        .alert("Xác nhận đổi Launcher mặc định", isPresented: Binding(
+            get: { pendingLauncher != nil },
+            set: { if !$0 { pendingLauncher = nil } }
+        )) {
+            Button("Hủy", role: .cancel) { pendingLauncher = nil }
+            Button("Chạy lệnh đổi") {
+                if let target = pendingLauncher {
+                    pendingLauncher = nil
+                    let shouldDisable = disableDefaultLaunchersOnSwitch
+                    Task {
+                        let (ok, msg) = await adb.setDefaultLauncher(component: target.component, disableDefaults: shouldDisable)
+                        showNotice(ok ? "Đổi Launcher thành công" : "Đổi Launcher thất bại", msg, style: ok ? .success : .error)
+                    }
+                }
+            }
+        } message: {
+            let target = pendingLauncher?.component ?? ""
+            let targetPkg = pendingLauncher?.packageName ?? ""
+            let cmds = (disableDefaultLaunchersOnSwitch ? ADBService.defaultLauncherPackages.filter { $0 != targetPkg }.map { "adb shell pm disable-user --user 0 \($0)" } : []) + ["adb shell cmd package set-home-activity \(target)"]
+            Text(cmds.joined(separator: "\n"))
         }
         .fileImporter(
             isPresented: $showImporter,
@@ -426,25 +529,35 @@ struct ContentView: View {
         .fileImporter(
             isPresented: $showAPKImporter,
             allowedContentTypes: [UTType(filenameExtension: "apk") ?? .data],
-            allowsMultipleSelection: false
+            allowsMultipleSelection: true
         ) { result in
             switch result {
             case .success(let urls):
-                guard let url = urls.first else { return }
-                let didStart = url.startAccessingSecurityScopedResource()
-                defer { if didStart { url.stopAccessingSecurityScopedResource() } }
-                do {
-                    let data = try Data(contentsOf: url)
-                    let name = url.lastPathComponent
-                    Task {
-                        let (ok, msg) = await adb.installAPK(data: data, fileName: name)
-                        showNotice(ok ? "Cài APK thành công" : "Cài APK thất bại", msg)
+                guard !urls.isEmpty else { return }
+                var items: [(name: String, data: Data)] = []
+                var readErrors: [String] = []
+                for url in urls {
+                    let didStart = url.startAccessingSecurityScopedResource()
+                    defer { if didStart { url.stopAccessingSecurityScopedResource() } }
+                    do {
+                        let data = try Data(contentsOf: url)
+                        items.append((name: url.lastPathComponent, data: data))
+                    } catch {
+                        readErrors.append("\(url.lastPathComponent): \(error.localizedDescription)")
                     }
-                } catch {
-                    showNotice("Không đọc được file APK", error.localizedDescription)
+                }
+                guard !items.isEmpty else {
+                    showNotice("Không đọc được file APK", readErrors.joined(separator: "\n"), style: .error)
+                    return
+                }
+                Task {
+                    let (okCount, failCount, summary) = await adb.installMultipleAPKs(items: items)
+                    let title = failCount == 0 ? "Cài APK thành công (\(okCount)/\(items.count))" : "Kết quả cài APK (\(okCount)/\(items.count))"
+                    let finalMsg = readErrors.isEmpty ? summary : summary + "\n\nLỗi đọc file:\n" + readErrors.joined(separator: "\n")
+                    showNotice(title, finalMsg, style: failCount == 0 ? .success : (okCount > 0 ? .warning : .error))
                 }
             case .failure(let error):
-                showNotice("Lỗi chọn file APK", error.localizedDescription)
+                showNotice("Lỗi chọn file APK", error.localizedDescription, style: .error)
             }
         }
 
@@ -452,23 +565,65 @@ struct ContentView: View {
 
     // MARK: - Helpers
 
-    private func openRemote(_ box: AndroidBox) {
-        Task {
-            if adb.connectedBox != nil {
-                await adb.disconnect(silent: true)
-            }
-            activeRemoteBox = box
-        }
-    }
-
     private func hideKeyboard() {
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
     }
 
-    private func showNotice(_ title: String, _ message: String) {
+    private func showToast(_ message: String, style: ToastStyle = .success) {
+        toastTask?.cancel()
+        toastItem = ToastBanner(message: message, style: style)
+        toastTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_800_000_000)
+            if !Task.isCancelled {
+                toastItem = nil
+            }
+        }
+    }
+
+    private func toastBannerView(_ toast: ToastBanner) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: toast.style.icon)
+                .font(.system(size: 16, weight: .bold))
+                .foregroundColor(.white)
+            Text(toast.message)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(.white)
+                .lineLimit(2)
+            Spacer(minLength: 4)
+            Image(systemName: "xmark")
+                .font(.system(size: 11, weight: .bold))
+                .foregroundColor(.white.opacity(0.8))
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(toast.style.color.opacity(0.95))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .shadow(color: Color.black.opacity(0.22), radius: 10, x: 0, y: 4)
+        .onTapGesture {
+            toastTask?.cancel()
+            toastItem = nil
+        }
+    }
+
+    private func inferToastStyle(from title: String) -> ToastStyle {
+        let lower = title.lowercased()
+        if lower.contains("lỗi") || lower.contains("thất bại") || lower.contains("không ") || lower.contains("thiếu") {
+            return .error
+        }
+        if lower.contains("chưa") || lower.contains("cảnh báo") {
+            return .warning
+        }
+        if lower.contains("thành công") || lower.contains("đã ") {
+            return .success
+        }
+        return .info
+    }
+
+    private func showNotice(_ title: String, _ message: String, style: ToastStyle? = nil) {
         alertTitle = title
         alertMessage = message
         showAlert = true
+        showToast("\(title): \(message)", style: style ?? inferToastStyle(from: title))
     }
 
     private func applyRestore(replaceAll: Bool) {
@@ -490,6 +645,7 @@ struct ContentView: View {
             try data.write(to: url, options: .atomic)
             shareItem = ShareFileItem(url: url)
             adb.log(.info, "Đã tạo file sao lưu: \(url.lastPathComponent)")
+            showToast("Đã tạo file sao lưu JSON")
         } catch {
             showNotice("Lỗi sao lưu", error.localizedDescription)
         }
@@ -502,6 +658,7 @@ struct ContentView: View {
             try data.write(to: url, options: .atomic)
             shareItem = ShareFileItem(url: url)
             adb.log(.info, "Đã xuất báo cáo Excel .xlsx (\(exportRange.rawValue)): \(url.lastPathComponent)")
+            showToast("Đã xuất báo cáo Excel ADB (.xlsx)")
         } catch {
             showNotice("Lỗi xuất Excel", error.localizedDescription)
         }
@@ -532,7 +689,10 @@ struct ContentView: View {
                 if let mac = await adb.fetchMACAddress() {
                     store.updateMAC(for: savedBox, mac: mac)
                 }
+                showToast("Đã kết nối ADB tới \(savedBox.host)")
                 selectedTab = .command
+            } else {
+                showToast("Kết nối ADB thất bại: \(adb.lastError ?? savedBox.host)", style: .error)
             }
         }
     }
@@ -1015,7 +1175,7 @@ struct ContentView: View {
 
                 Spacer()
 
-                Button { store.toggleCompleted(box) } label: {
+                Button { store.toggleCompleted(box); showToast(box.isCompleted ? "Đã đánh dấu Chưa làm" : "Đã đánh dấu Đã làm", style: .info) } label: {
                     Text(box.isCompleted ? "Đã làm" : "Chưa làm")
                         .font(.system(size: 10, weight: .bold))
                         .foregroundColor(box.isCompleted ? FBTheme.green : FBTheme.textSecondary)
@@ -1023,17 +1183,6 @@ struct ContentView: View {
                         .padding(.vertical, 4)
                         .background(box.isCompleted ? FBTheme.greenSoft : FBTheme.inputBg)
                         .clipShape(Capsule())
-                }
-
-                Button {
-                    openRemote(box)
-                } label: {
-                    Image(systemName: "display")
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundColor(FBTheme.blue)
-                        .padding(7)
-                        .background(FBTheme.blueSoft)
-                        .clipShape(Circle())
                 }
 
                 Button(isActive ? "Đang nối" : "Kết nối") {
@@ -1325,12 +1474,48 @@ struct ContentView: View {
         }
         .fbCardStyle()
 
+        // Đồng bộ thời gian & múi giờ
         VStack(alignment: .leading, spacing: 10) {
-            Label("Cài nhanh APK từ iPhone", systemImage: "arrow.down.app.fill")
+            Label("Đồng bộ thời gian & múi giờ", systemImage: "clock.badge.checkmark.fill")
                 .font(.system(size: 15, weight: .bold))
                 .foregroundColor(FBTheme.textPrimary)
 
-            Text("Chọn tệp .apk trong ứng dụng Tệp trên iPhone, app sẽ tự đẩy sang Box và chạy pm install -r -d.")
+            Text("Lấy giờ và múi giờ hiện tại từ iPhone (\(TimeZone.current.identifier)) đẩy sang Android Box để tránh lỗi lệch giờ/HTTPS.")
+                .font(.system(size: 12))
+                .foregroundColor(FBTheme.textSecondary)
+
+            Button {
+                Task {
+                    let (ok, msg) = await adb.syncTimeFromDevice()
+                    showNotice(ok ? "Đồng bộ thời gian thành công" : "Đồng bộ thời gian thất bại", msg, style: ok ? .success : .error)
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    if adb.isSyncingTime {
+                        ProgressView().tint(.white).scaleEffect(0.8)
+                    } else {
+                        Image(systemName: "clock.arrow.2.circlepath")
+                    }
+                    Text(adb.isSyncingTime ? "Đang đồng bộ…" : "Đồng bộ giờ ngay từ iPhone")
+                }
+                .font(.system(size: 14, weight: .bold))
+                .foregroundColor(.white)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 10)
+                .background(isConnected ? FBTheme.blue : FBTheme.textSecondary.opacity(0.4))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+            .disabled(!isConnected || adb.isSyncingTime)
+        }
+        .fbCardStyle()
+
+        // Cài nhiều APK từ iPhone
+        VStack(alignment: .leading, spacing: 10) {
+            Label("Cài nhanh 1 hoặc nhiều APK", systemImage: "arrow.down.app.fill")
+                .font(.system(size: 15, weight: .bold))
+                .foregroundColor(FBTheme.textPrimary)
+
+            Text("Chọn 1 hoặc nhiều tệp .apk cùng lúc trong ứng dụng Tệp trên iPhone, app sẽ lần lượt đẩy lên Box và chạy pm install -r -d.")
                 .font(.system(size: 12))
                 .foregroundColor(FBTheme.textSecondary)
 
@@ -1352,7 +1537,7 @@ struct ContentView: View {
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "folder.badge.plus")
-                    Text("Chọn file .apk và cài lên Box")
+                    Text("Chọn file .apk (nhiều file) & cài lên Box")
                 }
                 .font(.system(size: 14, weight: .bold))
                 .foregroundColor(.white)
@@ -1362,6 +1547,102 @@ struct ContentView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 8))
             }
             .disabled(!isConnected || adb.isInstallingAPK)
+        }
+        .fbCardStyle()
+
+        // Đổi Launcher mặc định
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Đổi Launcher mặc định", systemImage: "house.fill")
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundColor(FBTheme.textPrimary)
+                Spacer()
+                Button {
+                    Task {
+                        let (ok, msg) = await adb.fetchLaunchers()
+                        showToast(msg, style: ok ? .success : .error)
+                    }
+                } label: {
+                    Text(adb.isLoadingLaunchers ? "Đang quét…" : "Quét Launcher")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(isConnected ? FBTheme.blue : FBTheme.textSecondary.opacity(0.4))
+                        .clipShape(Capsule())
+                }
+                .disabled(!isConnected || adb.isLoadingLaunchers)
+            }
+
+            if !adb.currentLauncher.isEmpty {
+                Text("Hiện tại: \(adb.currentLauncher)")
+                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                    .foregroundColor(FBTheme.green)
+                    .padding(7)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(FBTheme.greenSoft)
+                    .clipShape(RoundedRectangle(cornerRadius: 7))
+            }
+
+            Toggle(isOn: $disableDefaultLaunchersOnSwitch) {
+                Text("Tắt launcher gốc (com.android.launcher, com.oranth.*)")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(FBTheme.textPrimary)
+            }
+            .tint(FBTheme.blue)
+
+            if adb.launcherOptions.isEmpty {
+                Text(isConnected ? "Bấm Quét Launcher để hiển thị các ứng dụng có Launcher trên Box." : "Hãy kết nối ADB trước.")
+                    .font(.system(size: 12))
+                    .foregroundColor(FBTheme.textSecondary)
+            } else {
+                ForEach(adb.launcherOptions) { option in
+                    let isCurrent = option.component == adb.currentLauncher
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(option.packageName)
+                                .font(.system(size: 12.5, weight: .bold))
+                                .foregroundColor(FBTheme.textPrimary)
+                                .lineLimit(1)
+                            Text(option.component)
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundColor(FBTheme.textSecondary)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 4)
+                        Button {
+                            pendingLauncher = option
+                        } label: {
+                            Text(isCurrent ? "Đang dùng" : "Đặt mặc định")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(isCurrent ? FBTheme.green : FBTheme.blue)
+                                .clipShape(Capsule())
+                        }
+                    }
+                    .padding(9)
+                    .background(FBTheme.inputBg.opacity(0.7))
+                    .clipShape(RoundedRectangle(cornerRadius: 9))
+                }
+            }
+
+            Button {
+                Task {
+                    let (ok, msg) = await adb.enableDefaultLaunchers()
+                    showNotice(ok ? "Đã bật lại Launcher gốc" : "Không bật lại được", msg, style: ok ? .success : .error)
+                }
+            } label: {
+                Text("Bật lại Launcher gốc (khôi phục)")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(FBTheme.amber)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .background(FBTheme.amber.opacity(0.12))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+            .disabled(!isConnected)
         }
         .fbCardStyle()
     }
@@ -1389,12 +1670,15 @@ struct ContentView: View {
     private var appsTabContent: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Label("Ứng dụng trên Box (\(adb.installedApps.count))", systemImage: "square.grid.2x2.fill")
+                Label("Ứng dụng trên Box", systemImage: "square.grid.2x2.fill")
                     .font(.system(size: 15, weight: .bold))
                     .foregroundColor(FBTheme.textPrimary)
                 Spacer()
                 Button {
-                    Task { await adb.fetchInstalledApps() }
+                    Task {
+                        let (ok, msg) = await adb.fetchInstalledApps()
+                        showToast(msg, style: ok ? .success : .error)
+                    }
                 } label: {
                     Text(adb.isLoadingApps ? "Đang tải…" : "Làm mới")
                         .font(.system(size: 12, weight: .bold))
@@ -1405,6 +1689,28 @@ struct ContentView: View {
                         .clipShape(Capsule())
                 }
                 .disabled(!isConnected || adb.isLoadingApps)
+            }
+
+            HStack(spacing: 6) {
+                ForEach(AppListCategory.allCases) { cat in
+                    let count = cat == .user ? adb.installedApps.count : adb.systemApps.count
+                    let active = appListCategory == cat
+                    Button {
+                        appListCategory = cat
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: cat == .user ? "app.badge.fill" : "gearshape.fill")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text("\(cat.rawValue) (\(count))")
+                                .font(.system(size: 12, weight: .bold))
+                        }
+                        .foregroundColor(active ? .white : FBTheme.textPrimary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 7)
+                        .background(active ? FBTheme.blue : FBTheme.inputBg)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                    }
+                }
             }
 
             HStack(spacing: 6) {
@@ -1419,26 +1725,51 @@ struct ContentView: View {
             .background(FBTheme.inputBg)
             .clipShape(RoundedRectangle(cornerRadius: 8))
 
+            let sourceList = appListCategory == .user ? adb.installedApps : adb.systemApps
             let q = appSearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let apps = q.isEmpty ? adb.installedApps : adb.installedApps.filter { $0.lowercased().contains(q) }
+            let apps = q.isEmpty ? sourceList : sourceList.filter { $0.lowercased().contains(q) }
 
             if apps.isEmpty {
-                Text(isConnected ? "Bấm Làm mới để liệt kê các ứng dụng người dùng đã cài trên Box." : "Hãy kết nối ADB trước.")
+                Text(isConnected ? "Bấm Làm mới để liệt kê ứng dụng \(appListCategory == .user ? "cài đặt" : "hệ thống") trên Box." : "Hãy kết nối ADB trước.")
                     .font(.system(size: 12))
                     .foregroundColor(FBTheme.textSecondary)
                     .padding(.vertical, 10)
             } else {
                 ForEach(apps, id: \.self) { pkg in
                     VStack(alignment: .leading, spacing: 6) {
-                        Text(pkg)
-                            .font(.system(size: 12.5, weight: .bold, design: .monospaced))
-                            .foregroundColor(FBTheme.textPrimary)
-                            .lineLimit(1)
                         HStack(spacing: 6) {
-                            appActionBtn("Mở", color: FBTheme.blue) { Task { await adb.openApp(pkg) } }
-                            appActionBtn("Ép dừng", color: FBTheme.amber) { Task { await adb.forceStopApp(pkg) } }
-                            appActionBtn("Xoá DL", color: FBTheme.textSecondary) { Task { await adb.clearAppData(pkg) } }
-                            appActionBtn("Gỡ", color: FBTheme.red) { Task { await adb.uninstallApp(pkg) } }
+                            Text(pkg)
+                                .font(.system(size: 12.5, weight: .bold, design: .monospaced))
+                                .foregroundColor(FBTheme.textPrimary)
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            Text(appListCategory == .user ? "Cài đặt" : "Hệ thống")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundColor(appListCategory == .user ? FBTheme.blue : FBTheme.amber)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background((appListCategory == .user ? FBTheme.blue : FBTheme.amber).opacity(0.14))
+                                .clipShape(Capsule())
+                        }
+                        HStack(spacing: 6) {
+                            appActionBtn("Mở", color: FBTheme.blue) {
+                                Task {
+                                    let (ok, msg) = await adb.openApp(pkg)
+                                    showNotice(ok ? "Mở ứng dụng thành công" : "Mở ứng dụng thất bại", msg, style: ok ? .success : .error)
+                                }
+                            }
+                            appActionBtn("Ép dừng", color: FBTheme.amber) {
+                                Task {
+                                    let (ok, msg) = await adb.forceStopApp(pkg)
+                                    showNotice(ok ? "Ép dừng thành công" : "Ép dừng thất bại", msg, style: ok ? .success : .error)
+                                }
+                            }
+                            appActionBtn("Xoá DL", color: FBTheme.textSecondary) {
+                                pendingClearPkg = pkg
+                            }
+                            appActionBtn("Gỡ", color: FBTheme.red) {
+                                pendingUninstallPkg = pkg
+                            }
                         }
                     }
                     .padding(9)
@@ -2003,107 +2334,6 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - Tab 3: Remote trực tiếp (Live H.264 stream giống scrcpy)
-
-    @ViewBuilder
-    private var remoteTabContent: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Label("Điều khiển trực tiếp màn hình Box", systemImage: "display")
-                .font(.system(size: 15, weight: .bold))
-                .foregroundColor(FBTheme.textPrimary)
-            Text("Chọn một Android Box bên dưới và bấm Remote để phát trực tiếp luồng hình ảnh H.264 (không gửi từng ảnh). Xoay ngang điện thoại để điều khiển toàn màn hình; luôn có nút Thoát về ADB ở góc trên trái.")
-                .font(.system(size: 12))
-                .foregroundColor(FBTheme.textSecondary)
-        }
-        .fbCardStyle()
-
-        if let connected = adb.connectedBox {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Circle().fill(FBTheme.green).frame(width: 9, height: 9)
-                    Text("Đang kết nối ADB")
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundColor(FBTheme.green)
-                    Spacer()
-                    Text(connected.address)
-                        .font(.system(size: 12, design: .monospaced))
-                        .foregroundColor(FBTheme.textSecondary)
-                }
-                Text(connected.displayTitle)
-                    .font(.system(size: 15, weight: .bold))
-                    .foregroundColor(FBTheme.textPrimary)
-                Button {
-                    openRemote(connected)
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "play.rectangle.fill")
-                        Text("Mở Remote trực tiếp (Xoay ngang)")
-                    }
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundColor(.white)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 11)
-                    .background(FBTheme.blue)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                }
-            }
-            .fbCardStyle()
-        }
-
-        if store.boxes.isEmpty && scanner.results.isEmpty {
-            VStack(spacing: 8) {
-                Image(systemName: "tv.slash")
-                    .font(.system(size: 28))
-                    .foregroundColor(FBTheme.textSecondary)
-                Text("Chưa có Box nào. Hãy quét mạng LAN hoặc nhập IP ở tab Kết nối trước.")
-                    .font(.system(size: 12))
-                    .foregroundColor(FBTheme.textSecondary)
-                    .multilineTextAlignment(.center)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 24)
-            .fbCardStyle()
-        } else {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Chọn Box để Remote (\(store.boxes.count))")
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundColor(FBTheme.textPrimary)
-
-                ForEach(store.boxes) { box in
-                    HStack(spacing: 10) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(box.displayTitle)
-                                .font(.system(size: 14, weight: .bold))
-                                .foregroundColor(FBTheme.textPrimary)
-                            Text(box.address)
-                                .font(.system(size: 12, design: .monospaced))
-                                .foregroundColor(FBTheme.textSecondary)
-                        }
-                        Spacer()
-                        Button {
-                            openRemote(box)
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "display")
-                                Text("Remote")
-                            }
-                            .font(.system(size: 12, weight: .bold))
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
-                            .background(FBTheme.blue)
-                            .clipShape(Capsule())
-                        }
-                    }
-                    .padding(10)
-                    .background(FBTheme.inputBg.opacity(0.6))
-                    .clipShape(RoundedRectangle(cornerRadius: 10))
-                }
-            }
-            .fbCardStyle()
-        }
-    }
-
     // MARK: - Tab 4: Lắp đặt Box (OCR MAC + 4 dịch vụ + Excel riêng)
 
     @ViewBuilder
@@ -2471,7 +2701,7 @@ struct ContentView: View {
                 .font(.system(size: 15, weight: .bold))
                 .foregroundColor(FBTheme.textPrimary)
 
-            Text("ADB BOX là công cụ kỹ thuật trên iPhone giúp quét mạng LAN, kết nối ADB TCP/IP trực tiếp tới Android Box, gửi lệnh nhanh, điều khiển màn hình trực tiếp bằng scrcpy v5.1 (ưu tiên 60 FPS), quản lý lịch sử lắp đặt và xuất báo cáo Excel tiện lợi.")
+            Text("ADB BOX là công cụ kỹ thuật trên iPhone giúp quét mạng LAN, kết nối ADB TCP/IP trực tiếp tới Android Box, gửi lệnh nhanh, cài APK, quản lý ứng dụng cài đặt/hệ thống, theo dõi lịch sử lắp đặt và xuất báo cáo Excel tiện lợi.")
                 .font(.system(size: 13))
                 .foregroundColor(FBTheme.textPrimary)
                 .lineSpacing(3)
@@ -2485,7 +2715,7 @@ struct ContentView: View {
 
             aboutFeatureRow(icon: "wifi", color: FBTheme.blue, title: "Quét LAN & ADB thuần Swift", desc: "Kết nối nhanh, không phụ thuộc thư viện ngoài, hỗ trợ đa luồng 1 socket TCP.")
             aboutFeatureRow(icon: "barcode", color: FBTheme.green, title: "Nhận diện MAC & giữ tên bền vững", desc: "Tự lấy MAC làm tên mặc định, lưu vĩnh viễn khi đổi tên và không mất Box cũ khi đổi mạng.")
-            aboutFeatureRow(icon: "display", color: FBTheme.blue, title: "Remote scrcpy v5.1 (60 FPS)", desc: "Phát trực tiếp màn hình H.264, xoay ngang toàn màn hình, thao tác chạm/vuốt tức thì.")
+            aboutFeatureRow(icon: "square.grid.2x2.fill", color: FBTheme.blue, title: "Quản lý APK & Ứng dụng", desc: "Tách riêng ứng dụng cài đặt và hệ thống; thông báo nổi & bảng kết quả cho mọi thao tác.")
             aboutFeatureRow(icon: "wrench.and.screwdriver.fill", color: FBTheme.amber, title: "Quản lý Lắp đặt & Quét OCR MAC", desc: "Chụp ảnh nhãn tự điền MAC, chọn 4 dịch vụ, lưu GPS & xuất Excel riêng biệt.")
             aboutFeatureRow(icon: "map.fill", color: FBTheme.green, title: "Bản đồ kép & Sao lưu JSON", desc: "Hiển thị riêng hoặc gộp chung điểm ADB và Lắp đặt; sao lưu khôi phục dễ dàng khi xoá app.")
         }
