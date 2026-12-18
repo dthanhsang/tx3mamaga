@@ -1,0 +1,155 @@
+import Foundation
+
+struct AndroidBox: Identifiable, Codable, Hashable {
+    var id: UUID = UUID()
+    var nickname: String
+    var host: String
+    var port: UInt16 = 5555
+    var lastSeen: Date = .now
+
+    // Định vị & theo dõi trạng thái làm việc
+    var latitude: Double?
+    var longitude: Double?
+    var locationName: String?
+    var isCompleted: Bool = false
+    var completedAt: Date?
+    var note: String?
+
+    var address: String { "\(host):\(port)" }
+
+    var hasLocation: Bool {
+        latitude != nil && longitude != nil
+    }
+
+    var coordinateText: String? {
+        guard let latitude, let longitude else { return nil }
+        return String(format: "%.5f, %.5f", latitude, longitude)
+    }
+
+    var mapsURL: URL? {
+        guard let latitude, let longitude else { return nil }
+        return URL(string: "https://maps.google.com/?q=\(latitude),\(longitude)")
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, nickname, host, port, lastSeen
+        case latitude, longitude, locationName
+        case isCompleted, completedAt, note
+    }
+
+    init(
+        id: UUID = UUID(),
+        nickname: String,
+        host: String,
+        port: UInt16 = 5555,
+        lastSeen: Date = .now,
+        latitude: Double? = nil,
+        longitude: Double? = nil,
+        locationName: String? = nil,
+        isCompleted: Bool = false,
+        completedAt: Date? = nil,
+        note: String? = nil
+    ) {
+        self.id = id
+        self.nickname = nickname
+        self.host = host
+        self.port = port
+        self.lastSeen = lastSeen
+        self.latitude = latitude
+        self.longitude = longitude
+        self.locationName = locationName
+        self.isCompleted = isCompleted
+        self.completedAt = completedAt
+        self.note = note
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        nickname = try c.decode(String.self, forKey: .nickname)
+        host = try c.decode(String.self, forKey: .host)
+        port = try c.decodeIfPresent(UInt16.self, forKey: .port) ?? 5555
+        lastSeen = try c.decodeIfPresent(Date.self, forKey: .lastSeen) ?? .now
+        latitude = try c.decodeIfPresent(Double.self, forKey: .latitude)
+        longitude = try c.decodeIfPresent(Double.self, forKey: .longitude)
+        locationName = try c.decodeIfPresent(String.self, forKey: .locationName)
+        isCompleted = try c.decodeIfPresent(Bool.self, forKey: .isCompleted) ?? false
+        completedAt = try c.decodeIfPresent(Date.self, forKey: .completedAt)
+        note = try c.decodeIfPresent(String.self, forKey: .note)
+    }
+}
+
+struct BoxBackupPayload: Codable {
+    var app: String = "ADB BOX"
+    var version: Int = 1
+    var exportedAt: Date = .now
+    var boxes: [AndroidBox]
+}
+
+struct CommandEntry: Identifiable {
+    let id = UUID()
+    let command: String
+    let output: String
+    let date = Date()
+    let succeeded: Bool
+    let exitCode: Int?
+    let durationMs: Int
+
+    var statusLabel: String {
+        if let code = exitCode {
+            return succeeded ? "OK (exit \(code))" : "Lỗi (exit \(code))"
+        }
+        return succeeded ? "Đã gửi" : "Thất bại"
+    }
+}
+
+enum ADBLogLevel: String, CaseIterable {
+    case info = "INFO"
+    case command = "CMD"
+    case output = "OUT"
+    case warning = "WARN"
+    case error = "ERR"
+}
+
+struct ADBLogEntry: Identifiable {
+    let id = UUID()
+    let timestamp = Date()
+    let level: ADBLogLevel
+    let message: String
+    let command: String?
+
+    init(level: ADBLogLevel, message: String, command: String? = nil) {
+        self.level = level
+        self.message = message
+        self.command = command
+    }
+
+    var formattedTime: String {
+        Self.formatter.string(from: timestamp)
+    }
+
+    var formattedLine: String {
+        switch level {
+        case .command:
+            let cmd = (command?.isEmpty == false ? command! : message)
+            return "[\(formattedTime)] C:\\> \(cmd)"
+        case .output:
+            return "[\(formattedTime)] \(message)"
+        case .info:
+            return "[\(formattedTime)] [INFO] \(message)"
+        case .warning:
+            return "[\(formattedTime)] [WARN] \(message)"
+        case .error:
+            if let command, !command.isEmpty {
+                return "[\(formattedTime)] [ERR] \(command) — \(message)"
+            }
+            return "[\(formattedTime)] [ERR] \(message)"
+        }
+    }
+
+    private static let formatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss.SSS"
+        return f
+    }()
+}
