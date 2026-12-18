@@ -21,24 +21,16 @@ struct CommandEntry: Identifiable {
 
     var statusLabel: String {
         if let code = exitCode {
-            return succeeded ? "Thành công (exit \(code))" : "Thất bại (exit \(code))"
+            return succeeded ? "OK (exit \(code))" : "Lỗi (exit \(code))"
         }
-        return succeeded ? "Đã gửi (không rõ exit)" : "Thất bại"
+        return succeeded ? "Đã gửi" : "Thất bại"
     }
-}
-
-enum YouTubeMuteStatus: Equatable {
-    case unknown
-    case checking
-    case muted(detail: String)
-    case active(detail: String)
-    case failed(detail: String)
 }
 
 enum ADBLogLevel: String, CaseIterable {
     case info = "INFO"
     case command = "CMD"
-    case output = "BOX"
+    case output = "OUT"
     case warning = "WARN"
     case error = "ERR"
 }
@@ -61,10 +53,25 @@ struct ADBLogEntry: Identifiable {
     }
 
     var formattedLine: String {
-        if let command, !command.isEmpty {
-            return "[\(formattedTime)] [\(level.rawValue)] $ \(command) — \(message)"
+        switch level {
+        case .command:
+            let cmd = (command?.isEmpty == false ? command! : message)
+            return "[\(formattedTime)] C:\\> \(cmd)"
+        case .output:
+            if let command, !command.isEmpty {
+                return "[\(formattedTime)] \(message)"
+            }
+            return "[\(formattedTime)] \(message)"
+        case .info:
+            return "[\(formattedTime)] [INFO] \(message)"
+        case .warning:
+            return "[\(formattedTime)] [WARN] \(message)"
+        case .error:
+            if let command, !command.isEmpty {
+                return "[\(formattedTime)] [ERR] \(command) — \(message)"
+            }
+            return "[\(formattedTime)] [ERR] \(message)"
         }
-        return "[\(formattedTime)] [\(level.rawValue)] \(message)"
     }
 
     private static let formatter: DateFormatter = {

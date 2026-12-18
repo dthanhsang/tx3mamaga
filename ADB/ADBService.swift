@@ -7,7 +7,6 @@ final class ADBService: ObservableObject {
     @Published private(set) var connectedBox: AndroidBox?
     @Published private(set) var isConnecting = false
     @Published private(set) var isExecuting = false
-    @Published private(set) var youtubeMuteStatus: YouTubeMuteStatus = .unknown
     @Published private(set) var liveBoxOutput: String = ""
     @Published var statusText = "Chưa kết nối"
     @Published var lastError: String?
@@ -20,11 +19,11 @@ final class ADBService: ObservableObject {
     static let exitSentinel = "__ADBBX_EXIT:"
     static let muteYouTubeSteps: [(label: String, command: String)] = [
         (
-            "Tắt dịch vụ TopAppMonitorAccessibilityService",
+            "Tắt TopAppMonitorAccessibilityService",
             "pm disable --user 0 com.kingroot.kinguser/com.kingroot.common.utils.system.monitor.top.TopAppMonitorAccessibilityService"
         ),
         (
-            "Xóa danh sách enabled_accessibility_services",
+            "Xóa enabled_accessibility_services",
             "settings delete secure enabled_accessibility_services"
         ),
         (
@@ -35,15 +34,15 @@ final class ADBService: ObservableObject {
 
     func log(_ level: ADBLogLevel, _ message: String, command: String? = nil) {
         logs.insert(ADBLogEntry(level: level, message: message, command: command), at: 0)
-        if logs.count > 400 {
-            logs = Array(logs.prefix(400))
+        if logs.count > 250 {
+            logs.removeSubrange(250...)
         }
     }
 
     func clearLogs() {
         logs.removeAll()
         liveBoxOutput = ""
-        log(.info, "Đã xóa nhật ký ADB.")
+        log(.info, "Đã xóa nhật ký.")
     }
 
     func exportLogsText() -> String {
@@ -53,28 +52,37 @@ final class ADBService: ObservableObject {
     @discardableResult
     func connect(to box: AndroidBox) async -> Bool {
         guard !isConnecting else {
-            log(.warning, "Đang có tiến trình kết nối khác, bỏ qua yêu cầu tới \(box.address).")
+            log(.warning, "Đang có tiến trình kết nối khác tới \(box.address).")
             return false
         }
         let cleanHost = box.host.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanHost.isEmpty, box.port > 0 else {
-            let msg = "Địa chỉ IP hoặc cổng ADB không hợp lệ (\(cleanHost):\(box.port))."
+            let msg = "Địa chỉ IP hoặc cổng không hợp lệ (\(cleanHost):\(box.port))."
             lastError = msg
-            statusText = "Thông tin không hợp lệ"
+            statusText = "IP/Port lỗi"
             log(.error, msg)
             return false
+        }
+
+        let targetAddress = "\(cleanHost):\(box.port)"
+
+        // Nếu đang kết nối đúng địa chỉ này thì báo kiểu Windows CMD
+        if let current = connectedBox, current.address == targetAddress, connection != nil {
+            log(.command, "adb connect \(targetAddress)", command: "adb connect \(targetAddress)")
+            log(.output, "already connected to \(targetAddress)")
+            liveBoxOutput = "C:\\> adb connect \(targetAddress)\nalready connected to \(targetAddress)"
+            statusText = "Đã kết nối · \(current.nickname)"
+            return true
         }
 
         await disconnect(silent: true)
         isConnecting = true
         lastError = nil
-        youtubeMuteStatus = .unknown
-        statusText = "Đang kết nối \(cleanHost):\(box.port)…"
-        log(.info, "Bắt đầu kết nối ADB tới \(cleanHost):\(box.port) (\(box.nickname))")
+        statusText = "Đang kết nối…"
+        log(.command, "adb connect \(targetAddress)", command: "adb connect \(targetAddress)")
         defer { isConnecting = false }
 
         do {
-            log(.info, "Đang tải hoặc tạo khóa RSA 2048-bit trong Keychain…")
             let keyPair = try keyStore.loadOrCreate()
 
             var builder = AdbConnection.Builder()
@@ -84,119 +92,78 @@ final class ADBService: ObservableObject {
             _ = builder.setDeviceName("ADBBox-iPhone")
             let adb = try builder.build()
 
-            log(.info, "Đang gửi bắt tay ADB (timeout 45s). Lần đầu hãy nhấn Allow trên Android Box.")
             let ok = try await adb.connect(timeout: 45, throwOnUnauthorised: false)
             guard ok else {
                 await adb.close()
                 throw NSError(
                     domain: "ADB",
                     code: 1,
-                    userInfo: [NSLocalizedDescriptionKey: "Thiết bị không chấp nhận xác thực ADB."]
+                    userInfo: [NSLocalizedDescriptionKey: "cannot authenticate \(targetAddress)"]
                 )
             }
 
             connection = adb
             connectedBox = box
             statusText = "Đã kết nối · \(box.nickname)"
-            log(.output, "Kết nối ADB thành công tới \(cleanHost):\(box.port).")
-            await checkYouTubeReadingStatus()
+            let msg = "connected to \(targetAddress)"
+            liveBoxOutput = "C:\\> adb connect \(targetAddress)\n\(msg)"
+            log(.output, msg)
             return true
         } catch {
             connection = nil
             connectedBox = nil
-            youtubeMuteStatus = .unknown
             statusText = "Kết nối thất bại"
-            let message = Self.friendlyMessage(error)
+            let message = Self.friendlyMessage(error, address: targetAddress)
             lastError = message
-            log(.error, "Kết nối thất bại: \(message) [\(error.localizedDescription)]")
+            liveBoxOutput = "C:\\> adb connect \(targetAddress)\n\(message)"
+            log(.error, message)
             return false
         }
     }
 
     func disconnect(silent: Bool = false) async {
+        let prevAddress = connectedBox?.address
         if let connection {
             await connection.close()
             if !silent {
-                log(.info, "Đã ngắt kết nối ADB.")
+                log(.command, "adb disconnect", command: "adb disconnect")
+                let msg = prevAddress.map { "disconnected \($0)" } ?? "disconnected everything"
+                log(.output, msg)
+                liveBoxOutput = "C:\\> adb disconnect\n\(msg)"
             }
         }
         connection = nil
         connectedBox = nil
-        youtubeMuteStatus = .unknown
-        liveBoxOutput = ""
-        statusText = "Chưa kết nối"
-    }
-
-    /// Tự kiểm tra xem dịch vụ trợ năng / tiếng YouTube đọc đã tắt trên Android Box hay chưa
-    func checkYouTubeReadingStatus() async {
-        guard connectedBox != nil else {
-            youtubeMuteStatus = .unknown
-            return
-        }
-        youtubeMuteStatus = .checking
-        log(.info, "Tự động kiểm tra trạng thái tắt tiếng YouTube đọc trên Box…")
-
-        let probeCmd = "echo ENABLED=$(settings get secure accessibility_enabled); echo SERVICES=$(settings get secure enabled_accessibility_services)"
-        guard let result = await runRawShell(probeCmd, recordHistory: false, silentLogStart: true) else {
-            youtubeMuteStatus = .failed(detail: "Không nhận được phản hồi kiểm tra từ Box.")
-            return
-        }
-
-        let lines = result.output.split(whereSeparator: \.isNewline).map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
-        let enabledVal = lines.first(where: { $0.hasPrefix("ENABLED=") }).map { String($0.dropFirst("ENABLED=".count)) } ?? ""
-        let servicesVal = lines.first(where: { $0.hasPrefix("SERVICES=") }).map { String($0.dropFirst("SERVICES=".count)) } ?? ""
-
-        let hasTopApp = servicesVal.localizedCaseInsensitiveContains("TopAppMonitorAccessibilityService")
-            || servicesVal.localizedCaseInsensitiveContains("kingroot")
-        let isAccessibilityOn = enabledVal == "1"
-
-        if !hasTopApp && (enabledVal == "0" || enabledVal == "null" || enabledVal.isEmpty) {
-            let detail = "Trợ năng: \(enabledVal.isEmpty ? "0" : enabledVal) · Không còn dịch vụ đọc."
-            youtubeMuteStatus = .muted(detail: detail)
-            log(.output, "Kiểm tra: ĐÃ TẮT tiếng YouTube đọc (\(detail)).")
-        } else if !isAccessibilityOn && !hasTopApp {
-            let detail = "Trợ năng đang tắt (\(enabledVal))."
-            youtubeMuteStatus = .muted(detail: detail)
-            log(.output, "Kiểm tra: ĐÃ TẮT tiếng YouTube đọc (\(detail)).")
-        } else {
-            let detail = "ENABLED=\(enabledVal.isEmpty ? "?" : enabledVal), SERVICES=\(servicesVal.isEmpty ? "trống" : servicesVal)"
-            youtubeMuteStatus = .active(detail: detail)
-            log(.warning, "Kiểm tra: CHƯA TẮT tiếng YouTube đọc (\(detail)). Gợi ý chạy lệnh tắt.")
+        if !silent {
+            statusText = "Chưa kết nối"
         }
     }
 
-    /// Chạy phím tắt Tắt tiếng YouTube đọc (tự bỏ qua B1 nếu đã kết nối, tách riêng 3 lệnh để biết rõ từng bước)
+    /// Phím tắt Tắt tiếng YouTube đọc (tự bỏ qua B1 nếu đã kết nối, chạy tuần tự 3 lệnh)
     func runMuteYouTubeReading(targetBox: AndroidBox?) async {
-        log(.info, "Bắt đầu phím tắt: Tắt tiếng YouTube đọc")
         if connectedBox == nil {
             guard let box = targetBox else {
-                let msg = "Chưa kết nối ADB và chưa có IP hợp lệ cho B1 (adb connect ip)."
+                let msg = "Chưa kết nối ADB và chưa có IP hợp lệ cho adb connect."
                 lastError = msg
                 log(.error, msg)
                 return
             }
-            log(.command, "B1: Kết nối ADB tới \(box.address)", command: "adb connect \(box.address)")
             let connected = await connect(to: box)
-            guard connected else {
-                log(.error, "Dừng phím tắt vì B1 kết nối thất bại.")
-                return
-            }
+            guard connected else { return }
         } else if let current = connectedBox {
-            log(.info, "Bỏ qua B1 vì đã kết nối ADB tới \(current.address).")
+            log(.output, "already connected to \(current.address)")
         }
 
-        var anySuccess = false
-        for (idx, step) in Self.muteYouTubeSteps.enumerated() {
-            log(.info, "B2.\(idx + 1): \(step.label)")
-            if let res = await runRawShell(step.command, recordHistory: true, silentLogStart: false), res.succeeded {
-                anySuccess = true
+        var okCount = 0
+        for step in Self.muteYouTubeSteps {
+            if let res = await runRawShell(step.command, recordHistory: true), res.succeeded {
+                okCount += 1
             }
         }
-
-        if anySuccess {
-            await checkYouTubeReadingStatus()
+        if okCount == Self.muteYouTubeSteps.count {
+            log(.info, "Hoàn tất tắt tiếng YouTube đọc (\(okCount)/\(Self.muteYouTubeSteps.count) lệnh OK).")
         } else {
-            log(.warning, "Các lệnh tắt đều trả về lỗi — hãy kiểm tra chi tiết phản hồi trong LogADB.")
+            log(.warning, "Tắt tiếng YouTube đọc xong: \(okCount)/\(Self.muteYouTubeSteps.count) lệnh OK. Xem chi tiết phản hồi bên dưới.")
         }
     }
 
@@ -206,7 +173,7 @@ final class ADBService: ObservableObject {
             log(.warning, "Bỏ qua lệnh rỗng.")
             return
         }
-        _ = await runRawShell(command, recordHistory: true, silentLogStart: false)
+        _ = await runRawShell(command, recordHistory: true)
     }
 
     private struct RawShellResult {
@@ -215,11 +182,11 @@ final class ADBService: ObservableObject {
         let succeeded: Bool
     }
 
-    private func runRawShell(_ command: String, recordHistory: Bool, silentLogStart: Bool) async -> RawShellResult? {
+    private func runRawShell(_ command: String, recordHistory: Bool) async -> RawShellResult? {
         guard let connection else {
-            let msg = "Hãy kết nối Android Box trước khi gửi lệnh."
-            lastError = msg
-            log(.error, msg, command: command)
+            let msg = "error: no devices/emulators found"
+            lastError = "Hãy kết nối Android Box trước khi gửi lệnh."
+            log(.error, msg, command: "adb shell \(command)")
             return nil
         }
         guard !isExecuting else {
@@ -229,15 +196,16 @@ final class ADBService: ObservableObject {
 
         isExecuting = true
         lastError = nil
-        liveBoxOutput = ""
+        let cmdDisplay = "adb shell \(command)"
+        liveBoxOutput = "C:\\> \(cmdDisplay)"
         let start = Date()
-        if !silentLogStart {
-            log(.command, "Gửi lệnh qua ADB shell", command: command)
-        }
+        log(.command, cmdDisplay, command: cmdDisplay)
         defer { isExecuting = false }
 
-        // Bọc lệnh với sentinel để ép Box luôn trả stdout + exit code thực
-        let wrappedCommand = "(\(command)); echo \"\"; echo \"\(Self.exitSentinel)$?\""
+        // QUAN TRỌNG: SwiftADB từ chối dấu ngoặc kép (") trong inline shell.
+        // Không dùng bất kỳ dấu " nào khi bọc lệnh.
+        let safeCommand = command.replacingOccurrences(of: "\"", with: "'")
+        let wrappedCommand = "(\(safeCommand)); echo; echo \(Self.exitSentinel)$?"
 
         do {
             let stream = try await connection.open(service: .shell, args: [wrappedCommand])
@@ -249,17 +217,8 @@ final class ADBService: ObservableObject {
                     if chunk.isEmpty { break }
                     rawData.append(chunk)
 
-                    if let text = String(data: chunk, encoding: .utf8) {
-                        let cleanedLive = text
-                            .replacingOccurrences(of: Self.exitSentinel, with: "[exit=")
-                            .trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !cleanedLive.isEmpty {
-                            liveBoxOutput += (liveBoxOutput.isEmpty ? "" : "\n") + cleanedLive
-                        }
-                    }
-
-                    if rawData.count > 2_000_000 {
-                        log(.warning, "Phản hồi vượt 2 MB, tự động dừng đọc.", command: command)
+                    if rawData.count > 1_000_000 {
+                        log(.warning, "Phản hồi vượt 1 MB, tự động dừng đọc.")
                         break
                     }
                     if let currentStr = String(data: rawData, encoding: .utf8),
@@ -289,8 +248,11 @@ final class ADBService: ObservableObject {
             }
 
             let displayOutput = cleanOutput.isEmpty
-                ? (exitCode == 0 ? "(Thành công — không có dữ liệu in ra)" : "(Không có dữ liệu trả về từ Box)")
+                ? (exitCode == 0 ? "(OK — không có nội dung trả về)" : "(Không có dữ liệu trả về)")
                 : cleanOutput
+
+            let exitTag = exitCode.map { "exit \($0)" } ?? "exit ?"
+            liveBoxOutput = "C:\\> \(cmdDisplay)\n\(displayOutput)\n[\(exitTag) · \(elapsedMs) ms]"
 
             if recordHistory {
                 commandHistory.insert(
@@ -303,17 +265,16 @@ final class ADBService: ObservableObject {
                     ),
                     at: 0
                 )
-                if commandHistory.count > 100 { commandHistory = Array(commandHistory.prefix(100)) }
+                if commandHistory.count > 60 { commandHistory.removeSubrange(60...) }
             }
 
-            let exitBadge = exitCode.map { "exit \($0)" } ?? "không rõ exit"
-            let logLevel: ADBLogLevel = succeeded ? .output : .error
-            log(logLevel, "Box phản hồi [\(exitBadge) · \(elapsedMs) ms]:\n\(displayOutput)", command: command)
+            log(succeeded ? .output : .error, "\(displayOutput)\n[\(exitTag) · \(elapsedMs) ms]")
             return RawShellResult(output: cleanOutput, exitCode: exitCode, succeeded: succeeded)
         } catch {
             let elapsedMs = Int(Date().timeIntervalSince(start) * 1000)
-            let message = Self.friendlyMessage(error)
+            let message = Self.friendlyMessage(error, address: connectedBox?.address ?? "")
             lastError = message
+            liveBoxOutput = "C:\\> \(cmdDisplay)\n\(message)\n[error · \(elapsedMs) ms]"
             if recordHistory {
                 commandHistory.insert(
                     CommandEntry(
@@ -326,7 +287,7 @@ final class ADBService: ObservableObject {
                     at: 0
                 )
             }
-            log(.error, "Lỗi sau \(elapsedMs) ms: \(message) [\(error.localizedDescription)]", command: command)
+            log(.error, "\(message) (\(elapsedMs) ms)")
             return nil
         }
     }
@@ -363,31 +324,31 @@ final class ADBService: ObservableObject {
         var command = value.trimmingCharacters(in: .whitespacesAndNewlines)
         if command.hasPrefix("adb shell ") {
             command = String(command.dropFirst("adb shell ".count)).trimmingCharacters(in: .whitespacesAndNewlines)
-            if command.count >= 2,
-               ((command.hasPrefix("\"") && command.hasSuffix("\"")) || (command.hasPrefix("'") && command.hasSuffix("'"))) {
-                command.removeFirst()
-                command.removeLast()
-                command = command.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
         } else if command == "adb shell" {
-            command = ""
+            return ""
         }
-        return command
+        if command.count >= 2,
+           ((command.hasPrefix("\"") && command.hasSuffix("\"")) || (command.hasPrefix("'") && command.hasSuffix("'"))) {
+            command.removeFirst()
+            command.removeLast()
+            command = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return command.replacingOccurrences(of: "\"", with: "'")
     }
 
-    private static func friendlyMessage(_ error: Error) -> String {
+    private static func friendlyMessage(_ error: Error, address: String) -> String {
         let message = error.localizedDescription
         if message.localizedCaseInsensitiveContains("timeout") || message.localizedCaseInsensitiveContains("timed out") {
-            return "Hết thời gian chờ. Kiểm tra IP, cổng ADB và quyền Local Network."
+            return "failed to connect to '\(address)': timeout (kiểm tra IP, cổng và quyền Local Network)"
         }
         if message.localizedCaseInsensitiveContains("authentication") || message.localizedCaseInsensitiveContains("unauthorized") {
-            return "Xác thực bị từ chối. Kiểm tra hộp thoại Allow debugging trên Android Box."
+            return "cannot authenticate '\(address)': hãy nhấn Allow USB/Network debugging trên Box"
         }
         if message.localizedCaseInsensitiveContains("refused") {
-            return "Kết nối bị từ chối. Android Box chưa bật ADB over TCP/IP ở cổng này."
+            return "cannot connect to \(address): connection refused (Box chưa mở ADB TCP)"
         }
         if message.localizedCaseInsensitiveContains("no route") || message.localizedCaseInsensitiveContains("unreachable") {
-            return "Không định tuyến được tới thiết bị. Kiểm tra iPhone và Android Box có cùng mạng Wi-Fi không."
+            return "cannot connect to \(address): host unreachable (kiểm tra cùng Wi-Fi)"
         }
         return message
     }
