@@ -7,7 +7,8 @@ struct AndroidBox: Identifiable, Codable, Hashable {
     var port: UInt16 = 5555
     var lastSeen: Date = .now
 
-    // Định vị & theo dõi trạng thái làm việc
+    // Định danh MAC, vị trí GPS & theo dõi trạng thái làm việc
+    var macAddress: String?
     var latitude: Double?
     var longitude: Double?
     var locationName: String?
@@ -33,7 +34,7 @@ struct AndroidBox: Identifiable, Codable, Hashable {
 
     enum CodingKeys: String, CodingKey {
         case id, nickname, host, port, lastSeen
-        case latitude, longitude, locationName
+        case macAddress, latitude, longitude, locationName
         case isCompleted, completedAt, note
     }
 
@@ -43,6 +44,7 @@ struct AndroidBox: Identifiable, Codable, Hashable {
         host: String,
         port: UInt16 = 5555,
         lastSeen: Date = .now,
+        macAddress: String? = nil,
         latitude: Double? = nil,
         longitude: Double? = nil,
         locationName: String? = nil,
@@ -55,6 +57,7 @@ struct AndroidBox: Identifiable, Codable, Hashable {
         self.host = host
         self.port = port
         self.lastSeen = lastSeen
+        self.macAddress = macAddress
         self.latitude = latitude
         self.longitude = longitude
         self.locationName = locationName
@@ -70,6 +73,7 @@ struct AndroidBox: Identifiable, Codable, Hashable {
         host = try c.decode(String.self, forKey: .host)
         port = try c.decodeIfPresent(UInt16.self, forKey: .port) ?? 5555
         lastSeen = try c.decodeIfPresent(Date.self, forKey: .lastSeen) ?? .now
+        macAddress = try c.decodeIfPresent(String.self, forKey: .macAddress)
         latitude = try c.decodeIfPresent(Double.self, forKey: .latitude)
         longitude = try c.decodeIfPresent(Double.self, forKey: .longitude)
         locationName = try c.decodeIfPresent(String.self, forKey: .locationName)
@@ -79,11 +83,18 @@ struct AndroidBox: Identifiable, Codable, Hashable {
     }
 }
 
+struct ADBMacro: Identifiable, Codable, Hashable {
+    var id: UUID = UUID()
+    var title: String
+    var command: String
+}
+
 struct BoxBackupPayload: Codable {
     var app: String = "ADB BOX"
-    var version: Int = 1
+    var version: Int = 2
     var exportedAt: Date = .now
     var boxes: [AndroidBox]
+    var macros: [ADBMacro]?
 }
 
 struct CommandEntry: Identifiable {

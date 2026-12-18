@@ -137,6 +137,107 @@ final class ADBService: ObservableObject {
         return (await runRawShell(Self.muteYouTubeCommand, recordHistory: true))?.succeeded ?? false
     }
 
+    @Published private(set) var isBatchRunning = false
+    @Published private(set) var batchProgressText = ""
+
+    /// Cố gắng lấy địa chỉ MAC mặc định (ưu tiên eth0 -> ro.boot.mac -> wlan0 -> ip link)
+    func fetchMACAddress() async -> String? {
+        guard let box = connectedBox else { return nil }
+        let probe = "echo ETH=$(cat /sys/class/net/eth0/address 2>/dev/null); echo BOOT=$(getprop ro.boot.mac 2>/dev/null); echo WLAN=$(cat /sys/class/net/wlan0/address 2>/dev/null); echo IPLINK=$(ip link show eth0 2>/dev/null; ip link show wlan0 2>/dev/null)"
+        do {
+            let activeClient: DirectADBClient
+            if let existing = client, existing.isConnected {
+                activeClient = existing
+            } else {
+                let fresh = try await makeClient(host: box.host, port: box.port, timeout: 10)
+                client = fresh
+                activeClient = fresh
+            }
+            let output = try await activeClient.executeShell(probe, timeout: 8)
+            if let mac = Self.extractBestMAC(from: output) {
+                log(.info, "MAC của \(box.host): \(mac)")
+                return mac
+            }
+            return nil
+        } catch {
+            return nil
+        }
+    }
+
+    func sendKeyEvent(_ code: Int, label: String) async {
+        guard connectedBox != nil else { return }
+        log(.command, "adb shell input keyevent \(code)", command: "adb shell input keyevent \(code)")
+        do {
+            if let activeClient = client, activeClient.isConnected {
+                _ = try await activeClient.executeShell("input keyevent \(code)", timeout: 5)
+            } else if let box = connectedBox {
+                let fresh = try await makeClient(host: box.host, port: box.port, timeout: 8)
+                client = fresh
+                _ = try await fresh.executeShell("input keyevent \(code)", timeout: 5)
+            }
+            log(.output, "Đã gửi phím: \(label) (keyevent \(code))")
+        } catch {
+            log(.error, "Lỗi gửi phím \(label): \(error.localizedDescription)")
+        }
+    }
+
+    /// Chạy hàng loạt phím tắt Tắt YT đọc trên nhiều Box
+    func runBatchMuteYouTube(
+        boxes: [AndroidBox],
+        onResult: @escaping (AndroidBox, Bool, String?) -> Void
+    ) async {
+        guard !isBatchRunning, !boxes.isEmpty else { return }
+        isBatchRunning = true
+        defer {
+            isBatchRunning = false
+            batchProgressText = ""
+        }
+
+        var okCount = 0
+        for (idx, box) in boxes.enumerated() {
+            batchProgressText = "Đang chạy \(idx + 1)/\(boxes.count): \(box.host)"
+            log(.info, "Hàng loạt [\(idx + 1)/\(boxes.count)]: \(box.address)")
+            let connected = await connect(to: box)
+            guard connected else {
+                onResult(box, false, nil)
+                continue
+            }
+            let mac = await fetchMACAddress()
+            let ok = (await runRawShell(Self.muteYouTubeCommand, recordHistory: true))?.succeeded ?? false
+            if ok { okCount += 1 }
+            onResult(box, ok, mac)
+        }
+        log(.info, "Hoàn tất chạy hàng loạt: \(okCount)/\(boxes.count) Box OK.")
+    }
+
+    private static func extractBestMAC(from raw: String) -> String? {
+        let pattern = "([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}"
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+
+        func findValid(in text: String, allowPlaceholder: Bool) -> String? {
+            let range = NSRange(text.startIndex..., in: text)
+            for match in regex.matches(in: text, range: range) {
+                guard let r = Range(match.range, in: text) else { continue }
+                let mac = String(text[r]).uppercased()
+                if mac == "00:00:00:00:00:00" || mac == "FF:FF:FF:FF:FF:FF" { continue }
+                if !allowPlaceholder && mac == "02:00:00:00:00:00" { continue }
+                return mac
+            }
+            return nil
+        }
+
+        let lines = raw.components(separatedBy: .newlines)
+        let ethLine = lines.first(where: { $0.hasPrefix("ETH=") }) ?? ""
+        let bootLine = lines.first(where: { $0.hasPrefix("BOOT=") }) ?? ""
+        let wlanLine = lines.first(where: { $0.hasPrefix("WLAN=") }) ?? ""
+
+        return findValid(in: ethLine, allowPlaceholder: false)
+            ?? findValid(in: bootLine, allowPlaceholder: false)
+            ?? findValid(in: wlanLine, allowPlaceholder: false)
+            ?? findValid(in: raw, allowPlaceholder: false)
+            ?? findValid(in: raw, allowPlaceholder: true)
+    }
+
     func execute(_ rawCommand: String) async {
         let command = Self.normalizedShellCommand(rawCommand)
         guard !command.isEmpty else {

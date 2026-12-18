@@ -3,7 +3,7 @@ import Network
 import Security
 
 /// Client TCP ADB thuần Swift nói trực tiếp giao thức dây chính thức của Google (CNXN/AUTH/OPEN/OKAY/WRTE/CLSE).
-/// Gửi nguyên văn "shell:<command>\0" giống hệt adb.exe trên Windows — không qua lớp bọc args gây lỗi của SwiftADB.
+/// Gửi nguyên văn "shell:<command>\0" giống hệt adb.exe trên Windows — không qua lớp bọc args của thư viện ngoài.
 final class DirectADBClient {
     private static let cmdCNXN: UInt32 = 0x4E584E43 // "CNXN"
     private static let cmdAUTH: UInt32 = 0x48545541 // "AUTH"

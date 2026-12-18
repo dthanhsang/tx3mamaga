@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import MapKit
 import UniformTypeIdentifiers
 
 private enum DockTab: String, CaseIterable, Identifiable {
@@ -25,6 +26,21 @@ private enum LogFilter: String, CaseIterable, Identifiable {
     case commands = "Lệnh"
     case outputs = "Phản hồi"
     case errors = "Lỗi"
+
+    var id: String { rawValue }
+}
+
+private enum BoxFilter: String, CaseIterable, Identifiable {
+    case all = "Tất cả"
+    case pending = "Chưa làm"
+    case done = "Đã làm"
+
+    var id: String { rawValue }
+}
+
+private enum BackupSubTab: String, CaseIterable, Identifiable {
+    case report = "Báo cáo & Sao lưu"
+    case map = "Bản đồ"
 
     var id: String { rawValue }
 }
@@ -65,6 +81,12 @@ private struct ActivityView: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
 
+private struct BoxMapPin: Identifiable {
+    let id: UUID
+    let box: AndroidBox
+    let coordinate: CLLocationCoordinate2D
+}
+
 struct ContentView: View {
     @StateObject private var store = BoxStore()
     @StateObject private var scanner = NetworkScanner()
@@ -72,23 +94,40 @@ struct ContentView: View {
     @StateObject private var locationService = LocationService()
 
     @State private var selectedTab: DockTab = .connect
+    @State private var backupSubTab: BackupSubTab = .report
     @State private var logFilter: LogFilter = .all
+    @State private var boxFilter: BoxFilter = .all
+    @State private var exportRange: ExportDateRange = .all
+    @State private var searchText = ""
+
     @State private var commandText = "getprop ro.product.model"
+    @State private var showRemote = false
+    @State private var showAddMacro = false
+    @State private var newMacroTitle = ""
+    @State private var newMacroCommand = ""
+
     @State private var manualHost = ""
     @State private var manualPort = "5555"
     @State private var manualName = ""
+
     @State private var renamingBox: AndroidBox?
     @State private var renameText = ""
     @State private var notingBox: AndroidBox?
     @State private var noteText = ""
+
     @State private var alertTitle = ""
     @State private var alertMessage = ""
     @State private var showAlert = false
     @State private var shareItem: ShareFileItem?
     @State private var showImporter = false
-    @State private var replaceOnImport = false
     @State private var pendingRestoreData: Data?
     @State private var showRestoreChoice = false
+
+    @State private var mapRegion = MKCoordinateRegion(
+        center: CLLocationCoordinate2D(latitude: 21.0285, longitude: 105.8542),
+        span: MKCoordinateSpan(latitudeDelta: 0.08, longitudeDelta: 0.08)
+    )
+    @State private var selectedPinBox: AndroidBox?
 
     private var isConnected: Bool { adb.connectedBox != nil }
 
@@ -112,16 +151,36 @@ struct ContentView: View {
         return store.boxes.first
     }
 
+    private var filteredBoxes: [AndroidBox] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return store.boxes.filter { box in
+            switch boxFilter {
+            case .all: break
+            case .pending: if box.isCompleted { return false }
+            case .done: if !box.isCompleted { return false }
+            }
+            if query.isEmpty { return true }
+            return box.nickname.lowercased().contains(query)
+                || box.host.lowercased().contains(query)
+                || (box.macAddress?.lowercased().contains(query) ?? false)
+                || (box.locationName?.lowercased().contains(query) ?? false)
+                || (box.note?.lowercased().contains(query) ?? false)
+        }
+    }
+
     private var filteredLogs: [ADBLogEntry] {
         switch logFilter {
-        case .all:
-            return adb.logs
-        case .commands:
-            return adb.logs.filter { $0.level == .command }
-        case .outputs:
-            return adb.logs.filter { $0.level == .output }
-        case .errors:
-            return adb.logs.filter { $0.level == .error || $0.level == .warning }
+        case .all: return adb.logs
+        case .commands: return adb.logs.filter { $0.level == .command }
+        case .outputs: return adb.logs.filter { $0.level == .output }
+        case .errors: return adb.logs.filter { $0.level == .error || $0.level == .warning }
+        }
+    }
+
+    private var mapPins: [BoxMapPin] {
+        store.boxes.compactMap { box in
+            guard let lat = box.latitude, let lon = box.longitude else { return nil }
+            return BoxMapPin(id: box.id, box: box, coordinate: CLLocationCoordinate2D(latitude: lat, longitude: lon))
         }
     }
 
@@ -174,9 +233,7 @@ struct ContentView: View {
             TextField("Tên gợi nhớ", text: $renameText)
             Button("Hủy", role: .cancel) { renamingBox = nil }
             Button("Lưu") {
-                if let box = renamingBox {
-                    store.rename(box, to: renameText)
-                }
+                if let box = renamingBox { store.rename(box, to: renameText) }
                 renamingBox = nil
             }
         }
@@ -187,10 +244,21 @@ struct ContentView: View {
             TextField("VD: Phòng khách tầng 1", text: $noteText)
             Button("Hủy", role: .cancel) { notingBox = nil }
             Button("Lưu") {
-                if let box = notingBox {
-                    store.updateNote(box, note: noteText)
-                }
+                if let box = notingBox { store.updateNote(box, note: noteText) }
                 notingBox = nil
+            }
+        }
+        .alert("Thêm phím tắt lệnh ADB", isPresented: $showAddMacro) {
+            TextField("Tên nút (VD: Xóa cache YT)", text: $newMacroTitle)
+            TextField("Lệnh shell (VD: pm clear ...)", text: $newMacroCommand)
+            Button("Hủy", role: .cancel) {
+                newMacroTitle = ""
+                newMacroCommand = ""
+            }
+            Button("Lưu") {
+                store.addMacro(title: newMacroTitle, command: newMacroCommand)
+                newMacroTitle = ""
+                newMacroCommand = ""
             }
         }
         .alert(alertTitle, isPresented: $showAlert) {
@@ -199,15 +267,9 @@ struct ContentView: View {
             Text(alertMessage)
         }
         .confirmationDialog("Khôi phục danh sách Box", isPresented: $showRestoreChoice, titleVisibility: .visible) {
-            Button("Gộp thêm vào danh sách hiện tại") {
-                applyRestore(replaceAll: false)
-            }
-            Button("Thay thế toàn bộ danh sách", role: .destructive) {
-                applyRestore(replaceAll: true)
-            }
-            Button("Hủy", role: .cancel) {
-                pendingRestoreData = nil
-            }
+            Button("Gộp thêm vào danh sách hiện tại") { applyRestore(replaceAll: false) }
+            Button("Thay thế toàn bộ danh sách", role: .destructive) { applyRestore(replaceAll: true) }
+            Button("Hủy", role: .cancel) { pendingRestoreData = nil }
         } message: {
             Text("Chọn cách nhập file sao lưu JSON vào ứng dụng.")
         }
@@ -259,8 +321,7 @@ struct ContentView: View {
     private func exportBackupJSON() {
         do {
             let data = try store.exportBackupData()
-            let stamp = Self.fileDateStamp()
-            let url = FileManager.default.temporaryDirectory.appendingPathComponent("ADB-BOX-Backup-\(stamp).json")
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("ADB-BOX-Backup-\(Self.fileDateStamp()).json")
             try data.write(to: url, options: .atomic)
             shareItem = ShareFileItem(url: url)
             adb.log(.info, "Đã tạo file sao lưu: \(url.lastPathComponent)")
@@ -270,13 +331,12 @@ struct ContentView: View {
     }
 
     private func exportExcelCSV() {
-        let data = store.exportExcelCSVData()
-        let stamp = Self.fileDateStamp()
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("ADB-BOX-BaoCao-\(stamp).csv")
+        let data = store.exportExcelCSVData(range: exportRange)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("ADB-BOX-BaoCao-\(Self.fileDateStamp()).csv")
         do {
             try data.write(to: url, options: .atomic)
             shareItem = ShareFileItem(url: url)
-            adb.log(.info, "Đã xuất báo cáo Excel: \(url.lastPathComponent)")
+            adb.log(.info, "Đã xuất báo cáo Excel (\(exportRange.rawValue)): \(url.lastPathComponent)")
         } catch {
             showNotice("Lỗi xuất Excel", error.localizedDescription)
         }
@@ -292,15 +352,65 @@ struct ContentView: View {
             }
         }
         store.upsert(boxToSave)
+
+        // Lấy GPS ngầm không chặn kết nối
         Task {
             if let loc = await locationService.requestCurrentLocation() {
                 store.updateLocation(for: boxToSave, latitude: loc.latitude, longitude: loc.longitude, address: loc.address)
             }
         }
+
+        // Kết nối ADB và tự động lấy địa chỉ MAC của Box
         Task {
             let ok = await adb.connect(to: boxToSave)
-            if ok { selectedTab = .command }
+            if ok {
+                if let mac = await adb.fetchMACAddress() {
+                    store.updateMAC(for: boxToSave, mac: mac)
+                }
+                selectedTab = .command
+            }
         }
+    }
+
+    private func runBatchAll() {
+        let targets: [AndroidBox]
+        if !scanner.results.isEmpty {
+            targets = scanner.results.map { item in
+                let existing = store.boxes.first(where: { $0.host == item.host && $0.port == item.port })
+                return existing ?? AndroidBox(nickname: "Box \(item.host)", host: item.host, port: item.port)
+            }
+        } else {
+            targets = store.boxes
+        }
+        guard !targets.isEmpty else { return }
+
+        for box in targets {
+            var copy = box
+            if let lat = locationService.lastLatitude, let lon = locationService.lastLongitude {
+                copy.latitude = lat
+                copy.longitude = lon
+                if let addr = locationService.lastAddress, !addr.isEmpty {
+                    copy.locationName = addr
+                }
+            }
+            store.upsert(copy)
+        }
+
+        selectedTab = .logs
+        Task {
+            await adb.runBatchMuteYouTube(boxes: targets) { box, ok, mac in
+                if let mac { store.updateMAC(for: box, mac: mac) }
+                if ok { store.markCompleted(box, note: "Đã tắt YT đọc") }
+            }
+        }
+    }
+
+    private func centerMapOnPins() {
+        guard let first = mapPins.first else { return }
+        mapRegion = MKCoordinateRegion(
+            center: first.coordinate,
+            span: MKCoordinateSpan(latitudeDelta: 0.04, longitudeDelta: 0.04)
+        )
     }
 
     private static func fileDateStamp() -> String {
@@ -330,7 +440,7 @@ struct ContentView: View {
                     Circle()
                         .fill(isConnected ? FBTheme.green : FBTheme.textSecondary.opacity(0.45))
                         .frame(width: 7, height: 7)
-                    Text(adb.statusText)
+                    Text(adb.isBatchRunning ? adb.batchProgressText : adb.statusText)
                         .font(.system(size: 12, weight: .medium))
                         .foregroundColor(FBTheme.textSecondary)
                         .lineLimit(1)
@@ -378,6 +488,9 @@ struct ContentView: View {
                 Button {
                     withAnimation(.easeOut(duration: 0.16)) {
                         selectedTab = tab
+                        if tab == .backup && backupSubTab == .map {
+                            centerMapOnPins()
+                        }
                     }
                 } label: {
                     VStack(spacing: 3) {
@@ -398,9 +511,7 @@ struct ContentView: View {
         .padding(5)
         .background(FBTheme.card)
         .clipShape(Capsule())
-        .overlay(
-            Capsule().stroke(FBTheme.border, lineWidth: 1)
-        )
+        .overlay(Capsule().stroke(FBTheme.border, lineWidth: 1))
         .shadow(color: Color.black.opacity(0.08), radius: 10, x: 0, y: 4)
         .padding(.horizontal, 14)
         .padding(.bottom, 12)
@@ -422,17 +533,33 @@ struct ContentView: View {
     }
 
     private var quickShortcutRow: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Phím tắt nhanh")
                     .font(.system(size: 13, weight: .bold))
                     .foregroundColor(FBTheme.textPrimary)
-                Text(isConnected ? "Đã nối \(adb.connectedBox?.address ?? "") · Bỏ qua B1" : "Tự kết nối B1 rồi chạy B2")
+                Text(isConnected ? "Đã nối \(adb.connectedBox?.address ?? "")" : "Tự nối B1 rồi chạy B2")
                     .font(.system(size: 11))
                     .foregroundColor(FBTheme.textSecondary)
                     .lineLimit(1)
             }
-            Spacer(minLength: 8)
+            Spacer(minLength: 6)
+
+            if scanner.results.count > 1 || store.boxes.count > 1 {
+                Button {
+                    runBatchAll()
+                } label: {
+                    Text(adb.isBatchRunning ? "Đang chạy…" : "Tất cả")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundColor(FBTheme.blue)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(FBTheme.blueSoft)
+                        .clipShape(Capsule())
+                }
+                .disabled(adb.isBatchRunning || adb.isExecuting)
+            }
+
             muteYouTubePillButton
         }
         .fbCardStyle()
@@ -445,6 +572,9 @@ struct ContentView: View {
                 let ok = await adb.runMuteYouTubeReading(targetBox: target)
                 if ok, let box = adb.connectedBox ?? target {
                     store.markCompleted(box, note: "Đã tắt YT đọc")
+                    if let mac = await adb.fetchMACAddress() {
+                        store.updateMAC(for: box, mac: mac)
+                    }
                 }
                 selectedTab = .logs
             }
@@ -461,8 +591,8 @@ struct ContentView: View {
             .background(FBTheme.blue)
             .clipShape(Capsule())
         }
-        .disabled(adb.isExecuting || adb.isConnecting)
-        .opacity((adb.isExecuting || adb.isConnecting) ? 0.65 : 1)
+        .disabled(adb.isExecuting || adb.isConnecting || adb.isBatchRunning)
+        .opacity((adb.isExecuting || adb.isConnecting || adb.isBatchRunning) ? 0.65 : 1)
     }
 
     private var lanScannerCard: some View {
@@ -505,8 +635,7 @@ struct ContentView: View {
             }
 
             if scanner.isScanning {
-                ProgressView(value: scanner.progress)
-                    .tint(FBTheme.blue)
+                ProgressView(value: scanner.progress).tint(FBTheme.blue)
             }
 
             Text(scanner.message)
@@ -644,7 +773,7 @@ struct ContentView: View {
                     .font(.system(size: 14, weight: .bold))
                     .foregroundColor(FBTheme.textPrimary)
                 Spacer()
-                Text("\(store.locatedCount) có GPS")
+                Text("\(store.macCount) MAC")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(FBTheme.blue)
                     .padding(.horizontal, 8)
@@ -653,121 +782,163 @@ struct ContentView: View {
                     .clipShape(Capsule())
             }
 
-            ForEach(store.boxes) { box in
-                let isActive = adb.connectedBox?.address == box.address
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 8) {
-                        Circle()
-                            .fill(isActive ? FBTheme.green : FBTheme.border)
-                            .frame(width: 9, height: 9)
-
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(box.nickname)
-                                .font(.system(size: 14, weight: .bold))
-                                .foregroundColor(FBTheme.textPrimary)
-                            Text(box.address)
-                                .font(.system(size: 12, design: .monospaced))
-                                .foregroundColor(FBTheme.textSecondary)
-                        }
-
-                        Spacer()
-
-                        Button {
-                            store.toggleCompleted(box)
-                        } label: {
-                            Text(box.isCompleted ? "Đã làm" : "Chưa làm")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundColor(box.isCompleted ? FBTheme.green : FBTheme.textSecondary)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(box.isCompleted ? FBTheme.greenSoft : FBTheme.inputBg)
-                                .clipShape(Capsule())
-                        }
-
-                        Button(isActive ? "Đang nối" : "Kết nối") {
-                            connectAndTrack(box)
-                        }
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundColor(isActive ? FBTheme.green : .white)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(isActive ? FBTheme.greenSoft : FBTheme.blue)
-                        .clipShape(Capsule())
-                    }
-
-                    if let note = box.note, !note.isEmpty {
-                        Text("Ghi chú: \(note)")
-                            .font(.system(size: 11))
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 12))
+                    .foregroundColor(FBTheme.textSecondary)
+                TextField("Tìm tên, IP, MAC, địa chỉ…", text: $searchText)
+                    .font(.system(size: 13))
+                    .autocorrectionDisabled()
+                if !searchText.isEmpty {
+                    Button { searchText = "" } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 13))
                             .foregroundColor(FBTheme.textSecondary)
                     }
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(FBTheme.inputBg)
+            .clipShape(RoundedRectangle(cornerRadius: 8))
 
-                    HStack(spacing: 6) {
-                        if let label = box.locationName ?? box.coordinateText {
-                            Label(label, systemImage: "mappin.and.ellipse")
-                                .font(.system(size: 11))
-                                .foregroundColor(FBTheme.blue)
-                                .lineLimit(1)
-                        } else {
-                            Text("Chưa gắn vị trí")
-                                .font(.system(size: 11))
-                                .foregroundColor(FBTheme.textSecondary)
-                        }
-                        Spacer(minLength: 4)
-                    }
-
-                    HStack(spacing: 8) {
-                        if let url = box.mapsURL {
-                            Button {
-                                UIApplication.shared.open(url)
-                            } label: {
-                                Label("Mở Maps", systemImage: "map.fill")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundColor(FBTheme.green)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 5)
-                                    .background(FBTheme.greenSoft)
-                                    .clipShape(Capsule())
-                            }
-                        }
-
-                        Spacer()
-
-                        Button {
-                            notingBox = box
-                            noteText = box.note ?? ""
-                        } label: {
-                            Image(systemName: "note.text")
-                                .font(.system(size: 13))
-                                .foregroundColor(FBTheme.textSecondary)
-                                .padding(5)
-                        }
-
-                        Button {
-                            renamingBox = box
-                            renameText = box.nickname
-                        } label: {
-                            Image(systemName: "pencil")
-                                .font(.system(size: 13))
-                                .foregroundColor(FBTheme.textSecondary)
-                                .padding(5)
-                        }
-
-                        Button {
-                            store.remove(box)
-                        } label: {
-                            Image(systemName: "trash")
-                                .font(.system(size: 13))
-                                .foregroundColor(FBTheme.red)
-                                .padding(5)
-                        }
+            HStack(spacing: 6) {
+                ForEach(BoxFilter.allCases) { f in
+                    let active = boxFilter == f
+                    Button { boxFilter = f } label: {
+                        Text(f.rawValue)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(active ? .white : FBTheme.textSecondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(active ? FBTheme.blue : FBTheme.inputBg)
+                            .clipShape(Capsule())
                     }
                 }
-                .padding(10)
-                .background(FBTheme.inputBg.opacity(0.6))
-                .clipShape(RoundedRectangle(cornerRadius: 10))
+            }
+
+            if filteredBoxes.isEmpty {
+                Text("Không có Box nào khớp bộ lọc.")
+                    .font(.system(size: 12))
+                    .foregroundColor(FBTheme.textSecondary)
+                    .padding(.vertical, 6)
+            } else {
+                ForEach(filteredBoxes) { box in
+                    savedBoxRow(box)
+                }
             }
         }
         .fbCardStyle()
+    }
+
+    private func savedBoxRow(_ box: AndroidBox) -> some View {
+        let isActive = adb.connectedBox?.address == box.address
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(isActive ? FBTheme.green : FBTheme.border)
+                    .frame(width: 9, height: 9)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(box.nickname)
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(FBTheme.textPrimary)
+                    Text(box.address)
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundColor(FBTheme.textSecondary)
+                }
+
+                Spacer()
+
+                Button { store.toggleCompleted(box) } label: {
+                    Text(box.isCompleted ? "Đã làm" : "Chưa làm")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(box.isCompleted ? FBTheme.green : FBTheme.textSecondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(box.isCompleted ? FBTheme.greenSoft : FBTheme.inputBg)
+                        .clipShape(Capsule())
+                }
+
+                Button(isActive ? "Đang nối" : "Kết nối") {
+                    connectAndTrack(box)
+                }
+                .font(.system(size: 12, weight: .bold))
+                .foregroundColor(isActive ? FBTheme.green : .white)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(isActive ? FBTheme.greenSoft : FBTheme.blue)
+                .clipShape(Capsule())
+            }
+
+            if let mac = box.macAddress, !mac.isEmpty {
+                Label("MAC: \(mac)", systemImage: "barcode")
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .foregroundColor(FBTheme.textPrimary)
+            }
+
+            if let note = box.note, !note.isEmpty {
+                Text("Ghi chú: \(note)")
+                    .font(.system(size: 11))
+                    .foregroundColor(FBTheme.textSecondary)
+            }
+
+            HStack(spacing: 8) {
+                if let label = box.locationName ?? box.coordinateText {
+                    Label(label, systemImage: "mappin.and.ellipse")
+                        .font(.system(size: 11))
+                        .foregroundColor(FBTheme.blue)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+            }
+
+            HStack(spacing: 8) {
+                if let url = box.mapsURL {
+                    Button { UIApplication.shared.open(url) } label: {
+                        Label("Mở Maps", systemImage: "map.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(FBTheme.green)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(FBTheme.greenSoft)
+                            .clipShape(Capsule())
+                    }
+                }
+
+                Spacer()
+
+                Button {
+                    notingBox = box
+                    noteText = box.note ?? ""
+                } label: {
+                    Image(systemName: "note.text")
+                        .font(.system(size: 13))
+                        .foregroundColor(FBTheme.textSecondary)
+                        .padding(5)
+                }
+
+                Button {
+                    renamingBox = box
+                    renameText = box.nickname
+                } label: {
+                    Image(systemName: "pencil")
+                        .font(.system(size: 13))
+                        .foregroundColor(FBTheme.textSecondary)
+                        .padding(5)
+                }
+
+                Button { store.remove(box) } label: {
+                    Image(systemName: "trash")
+                        .font(.system(size: 13))
+                        .foregroundColor(FBTheme.red)
+                        .padding(5)
+                }
+            }
+        }
+        .padding(10)
+        .background(FBTheme.inputBg.opacity(0.6))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
     }
 
     // MARK: - Tab 2: Lệnh
@@ -775,6 +946,8 @@ struct ContentView: View {
     @ViewBuilder
     private var commandTabContent: some View {
         terminalCard
+        macrosCard
+        remoteCard
         liveOutputCard
         if !adb.commandHistory.isEmpty {
             commandHistoryCard
@@ -793,8 +966,7 @@ struct ContentView: View {
 
             if !isConnected {
                 HStack(spacing: 6) {
-                    Image(systemName: "lock.fill")
-                        .font(.system(size: 12))
+                    Image(systemName: "lock.fill").font(.system(size: 12))
                     Text("Hãy kết nối ADB ở mục Kết nối trước khi nhập lệnh.")
                         .font(.system(size: 12, weight: .medium))
                 }
@@ -814,48 +986,159 @@ struct ContentView: View {
                 .textInputAutocapitalization(.never)
                 .disabled(!isConnected || adb.isExecuting)
 
-            HStack(spacing: 8) {
-                Button {
-                    let cmd = commandText
-                    Task { await adb.execute(cmd) }
-                } label: {
-                    HStack(spacing: 6) {
-                        if adb.isExecuting {
-                            ProgressView().tint(.white).scaleEffect(0.8)
-                        } else {
-                            Image(systemName: "paperplane.fill")
-                        }
-                        Text(adb.isExecuting ? "Đang chạy…" : "Gửi lệnh")
+            Button {
+                let cmd = commandText
+                Task { await adb.execute(cmd) }
+            } label: {
+                HStack(spacing: 6) {
+                    if adb.isExecuting {
+                        ProgressView().tint(.white).scaleEffect(0.8)
+                    } else {
+                        Image(systemName: "paperplane.fill")
                     }
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundColor(.white)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 10)
-                    .background(isConnected ? FBTheme.blue : FBTheme.textSecondary.opacity(0.4))
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    Text(adb.isExecuting ? "Đang chạy…" : "Gửi lệnh")
                 }
-                .disabled(!isConnected || adb.isExecuting)
+                .font(.system(size: 14, weight: .bold))
+                .foregroundColor(.white)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 10)
+                .background(isConnected ? FBTheme.blue : FBTheme.textSecondary.opacity(0.4))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+            .disabled(!isConnected || adb.isExecuting)
+        }
+        .fbCardStyle()
+    }
 
-                Button("Model") { commandText = "getprop ro.product.model" }
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(FBTheme.blue)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 10)
-                    .background(FBTheme.blueSoft)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                    .disabled(!isConnected)
+    private var macrosCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label("Phím tắt lệnh tùy chỉnh", systemImage: "bolt.fill")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundColor(FBTheme.textPrimary)
+                Spacer()
+                Button { showAddMacro = true } label: {
+                    Label("Thêm", systemImage: "plus")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(FBTheme.blue)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(FBTheme.blueSoft)
+                        .clipShape(Capsule())
+                }
+            }
 
-                Button("Android") { commandText = "getprop ro.build.version.release" }
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(FBTheme.blue)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 10)
-                    .background(FBTheme.blueSoft)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                    .disabled(!isConnected)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(store.macros) { macro in
+                        HStack(spacing: 4) {
+                            Button(macro.title) {
+                                commandText = macro.command
+                                if isConnected {
+                                    Task { await adb.execute(macro.command) }
+                                }
+                            }
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(FBTheme.blue)
+
+                            Button {
+                                store.removeMacro(macro)
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 9, weight: .bold))
+                                    .foregroundColor(FBTheme.textSecondary)
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(FBTheme.blueSoft)
+                        .clipShape(Capsule())
+                    }
+                }
             }
         }
         .fbCardStyle()
+    }
+
+    private var remoteCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                withAnimation(.easeOut(duration: 0.16)) { showRemote.toggle() }
+            } label: {
+                HStack {
+                    Label("Remote nhanh (D-Pad)", systemImage: "gamecontroller.fill")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(FBTheme.textPrimary)
+                    Spacer()
+                    Image(systemName: showRemote ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(FBTheme.textSecondary)
+                }
+            }
+
+            if showRemote {
+                VStack(spacing: 8) {
+                    remoteBtn(icon: "chevron.up", code: 19, label: "Lên")
+                    HStack(spacing: 12) {
+                        remoteBtn(icon: "chevron.left", code: 21, label: "Trái")
+                        Button {
+                            Task { await adb.sendKeyEvent(23, label: "OK") }
+                        } label: {
+                            Text("OK")
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundColor(.white)
+                                .frame(width: 58, height: 42)
+                                .background(isConnected ? FBTheme.blue : FBTheme.textSecondary.opacity(0.4))
+                                .clipShape(RoundedRectangle(cornerRadius: 10))
+                        }
+                        .disabled(!isConnected)
+                        remoteBtn(icon: "chevron.right", code: 22, label: "Phải")
+                    }
+                    remoteBtn(icon: "chevron.down", code: 20, label: "Xuống")
+
+                    HStack(spacing: 8) {
+                        remoteTextBtn("Back", code: 4)
+                        remoteTextBtn("Home", code: 3)
+                        remoteTextBtn("Vol-", code: 25)
+                        remoteTextBtn("Vol+", code: 24)
+                        remoteTextBtn("Mute", code: 164)
+                    }
+                    .padding(.top, 4)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.top, 4)
+            }
+        }
+        .fbCardStyle()
+    }
+
+    private func remoteBtn(icon: String, code: Int, label: String) -> some View {
+        Button {
+            Task { await adb.sendKeyEvent(code, label: label) }
+        } label: {
+            Image(systemName: icon)
+                .font(.system(size: 15, weight: .bold))
+                .foregroundColor(FBTheme.textPrimary)
+                .frame(width: 52, height: 38)
+                .background(FBTheme.inputBg)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+        }
+        .disabled(!isConnected)
+    }
+
+    private func remoteTextBtn(_ title: String, code: Int) -> some View {
+        Button {
+            Task { await adb.sendKeyEvent(code, label: title) }
+        } label: {
+            Text(title)
+                .font(.system(size: 11, weight: .bold))
+                .foregroundColor(FBTheme.blue)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+                .background(FBTheme.blueSoft)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+        }
+        .disabled(!isConnected)
     }
 
     private var liveOutputCard: some View {
@@ -952,9 +1235,7 @@ struct ContentView: View {
                         .background(FBTheme.blueSoft)
                         .clipShape(Capsule())
                 }
-                Button {
-                    adb.clearLogs()
-                } label: {
+                Button { adb.clearLogs() } label: {
                     Text("Xóa")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundColor(FBTheme.red)
@@ -968,9 +1249,7 @@ struct ContentView: View {
             HStack(spacing: 6) {
                 ForEach(LogFilter.allCases) { filter in
                     let active = logFilter == filter
-                    Button {
-                        logFilter = filter
-                    } label: {
+                    Button { logFilter = filter } label: {
                         Text(filter.rawValue)
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundColor(active ? .white : FBTheme.textSecondary)
@@ -999,19 +1278,53 @@ struct ContentView: View {
         .fbCardStyle()
     }
 
-    // MARK: - Tab 4: Sao lưu & Báo cáo Excel
+    // MARK: - Tab 4: Sao lưu, Excel & Bản đồ
 
     @ViewBuilder
     private var backupTabContent: some View {
+        HStack(spacing: 6) {
+            ForEach(BackupSubTab.allCases) { sub in
+                let active = backupSubTab == sub
+                Button {
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        backupSubTab = sub
+                        if sub == .map { centerMapOnPins() }
+                    }
+                } label: {
+                    Text(sub.rawValue)
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundColor(active ? .white : FBTheme.textSecondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(active ? FBTheme.blue : FBTheme.card)
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10)
+                                .stroke(active ? FBTheme.blue : FBTheme.border, lineWidth: 1)
+                        )
+                }
+            }
+        }
+
+        if backupSubTab == .report {
+            reportAndBackupSection
+        } else {
+            mapSection
+        }
+    }
+
+    @ViewBuilder
+    private var reportAndBackupSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             Label("Tổng quan danh sách Box", systemImage: "chart.bar.fill")
                 .font(.system(size: 15, weight: .bold))
                 .foregroundColor(FBTheme.textPrimary)
 
             HStack(spacing: 8) {
-                summaryTile(title: "Tổng Box", value: "\(store.boxes.count)", color: FBTheme.blue)
-                summaryTile(title: "Đã làm xong", value: "\(store.completedCount)", color: FBTheme.green)
-                summaryTile(title: "Đã gắn GPS", value: "\(store.locatedCount)", color: FBTheme.amber)
+                summaryTile(title: "Tổng", value: "\(store.boxes.count)", color: FBTheme.blue)
+                summaryTile(title: "Đã làm", value: "\(store.completedCount)", color: FBTheme.green)
+                summaryTile(title: "Có MAC", value: "\(store.macCount)", color: FBTheme.blue)
+                summaryTile(title: "Có GPS", value: "\(store.locatedCount)", color: FBTheme.amber)
             }
         }
         .fbCardStyle()
@@ -1021,16 +1334,30 @@ struct ContentView: View {
                 .font(.system(size: 15, weight: .bold))
                 .foregroundColor(FBTheme.textPrimary)
 
-            Text("File CSV chuẩn UTF-8 BOM mở thẳng bằng Microsoft Excel, Google Sheets hoặc Numbers giữ nguyên tiếng Việt có dấu (gồm tên, IP, trạng thái, ghi chú, thời gian, địa chỉ, tọa độ và link Google Maps).")
+            HStack(spacing: 6) {
+                ForEach(ExportDateRange.allCases) { r in
+                    let active = exportRange == r
+                    Button { exportRange = r } label: {
+                        Text(r.rawValue)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(active ? .white : FBTheme.textSecondary)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(active ? FBTheme.green : FBTheme.inputBg)
+                            .clipShape(Capsule())
+                    }
+                }
+            }
+
+            let count = store.boxes(in: exportRange).count
+            Text("Sẽ xuất \(count) Box (gồm Tên, IP, Địa chỉ MAC, Trạng thái, Ghi chú, Thời gian, Địa chỉ, Tọa độ, Link Google Maps).")
                 .font(.system(size: 12))
                 .foregroundColor(FBTheme.textSecondary)
 
-            Button {
-                exportExcelCSV()
-            } label: {
+            Button { exportExcelCSV() } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "square.and.arrow.up.fill")
-                    Text("Xuất báo cáo Excel")
+                    Text("Xuất báo cáo Excel (\(count) Box)")
                 }
                 .font(.system(size: 14, weight: .bold))
                 .foregroundColor(.white)
@@ -1039,8 +1366,8 @@ struct ContentView: View {
                 .background(FBTheme.green)
                 .clipShape(RoundedRectangle(cornerRadius: 8))
             }
-            .disabled(store.boxes.isEmpty)
-            .opacity(store.boxes.isEmpty ? 0.55 : 1)
+            .disabled(count == 0)
+            .opacity(count == 0 ? 0.55 : 1)
         }
         .fbCardStyle()
 
@@ -1049,14 +1376,12 @@ struct ContentView: View {
                 .font(.system(size: 15, weight: .bold))
                 .foregroundColor(FBTheme.textPrimary)
 
-            Text("Lưu file sao lưu .json vào Tệp (iCloud Drive), Zalo hoặc Google Drive. Sau khi xóa và cài lại app, chọn Khôi phục để nạp lại toàn bộ danh sách Box, vị trí GPS, trạng thái và ghi chú.")
+            Text("Lưu file .json (gồm danh sách Box, MAC, GPS, trạng thái, ghi chú và cả bộ phím tắt lệnh tùy chỉnh).")
                 .font(.system(size: 12))
                 .foregroundColor(FBTheme.textSecondary)
 
             HStack(spacing: 8) {
-                Button {
-                    exportBackupJSON()
-                } label: {
+                Button { exportBackupJSON() } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "square.and.arrow.down.fill")
                         Text("Sao lưu JSON")
@@ -1069,9 +1394,7 @@ struct ContentView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 8))
                 }
 
-                Button {
-                    showImporter = true
-                } label: {
+                Button { showImporter = true } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "arrow.counterclockwise")
                         Text("Khôi phục")
@@ -1088,13 +1411,112 @@ struct ContentView: View {
         .fbCardStyle()
     }
 
+    @ViewBuilder
+    private var mapSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Bản đồ Box (\(mapPins.count) điểm)", systemImage: "map.fill")
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundColor(FBTheme.textPrimary)
+                Spacer()
+                if !mapPins.isEmpty {
+                    Button("Căn giữa") { centerMapOnPins() }
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(FBTheme.blue)
+                }
+            }
+
+            if mapPins.isEmpty {
+                Text("Chưa có Box nào được gắn tọa độ GPS. Khi bạn ấn Kết nối, app sẽ tự động lưu vị trí ngầm cho từng Box.")
+                    .font(.system(size: 12))
+                    .foregroundColor(FBTheme.textSecondary)
+                    .padding(.vertical, 18)
+            } else {
+                Map(coordinateRegion: $mapRegion, annotationItems: mapPins) { pin in
+                    MapAnnotation(coordinate: pin.coordinate) {
+                        Button {
+                            selectedPinBox = pin.box
+                        } label: {
+                            VStack(spacing: 2) {
+                                Image(systemName: "mappin.circle.fill")
+                                    .font(.system(size: 26))
+                                    .foregroundColor(pin.box.isCompleted ? FBTheme.green : FBTheme.blue)
+                                    .background(Circle().fill(Color.white).frame(width: 18, height: 18))
+                                Text(pin.box.nickname)
+                                    .font(.system(size: 9, weight: .bold))
+                                    .foregroundColor(FBTheme.textPrimary)
+                                    .padding(.horizontal, 4)
+                                    .padding(.vertical, 1)
+                                    .background(Color.white.opacity(0.92))
+                                    .clipShape(Capsule())
+                            }
+                        }
+                    }
+                }
+                .frame(height: 360)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(FBTheme.border, lineWidth: 1))
+            }
+        }
+        .fbCardStyle()
+
+        if let box = selectedPinBox {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text(box.nickname)
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundColor(FBTheme.textPrimary)
+                    Spacer()
+                    Text(box.isCompleted ? "Đã làm" : "Chưa làm")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(box.isCompleted ? FBTheme.green : FBTheme.textSecondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(box.isCompleted ? FBTheme.greenSoft : FBTheme.inputBg)
+                        .clipShape(Capsule())
+                }
+                Text(box.address)
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundColor(FBTheme.textSecondary)
+                if let mac = box.macAddress {
+                    Text("MAC: \(mac)")
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundColor(FBTheme.textPrimary)
+                }
+                if let addr = box.locationName ?? box.coordinateText {
+                    Text(addr)
+                        .font(.system(size: 12))
+                        .foregroundColor(FBTheme.blue)
+                }
+                if let note = box.note, !note.isEmpty {
+                    Text("Ghi chú: \(note)")
+                        .font(.system(size: 12))
+                        .foregroundColor(FBTheme.textSecondary)
+                }
+                if let url = box.mapsURL {
+                    Button { UIApplication.shared.open(url) } label: {
+                        Label("Chỉ đường Google Maps", systemImage: "arrow.triangle.turn.up.right.diamond.fill")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundColor(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 9)
+                            .background(FBTheme.green)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                    }
+                    .padding(.top, 4)
+                }
+            }
+            .fbCardStyle()
+        }
+    }
+
     private func summaryTile(title: String, value: String, color: Color) -> some View {
         VStack(spacing: 4) {
             Text(value)
-                .font(.system(size: 20, weight: .bold))
+                .font(.system(size: 19, weight: .bold))
                 .foregroundColor(color)
             Text(title)
-                .font(.system(size: 11, weight: .medium))
+                .font(.system(size: 10, weight: .medium))
                 .foregroundColor(FBTheme.textSecondary)
                 .lineLimit(1)
         }

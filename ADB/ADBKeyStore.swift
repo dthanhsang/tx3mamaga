@@ -1,14 +1,18 @@
 import Foundation
 import Security
-import SwiftADB
+
+struct ADBKeyPair {
+    let privateKey: SecKey
+    let publicKey: SecKey
+}
 
 /// Keeps one RSA identity in the iOS Keychain so Android does not see a new host key on every launch.
 final class ADBKeyStore {
     private let tag = "com.dts.androidbox.adb-private-key".data(using: .utf8)!
 
-    func loadOrCreate() throws -> KeyPair {
+    func loadOrCreate() throws -> ADBKeyPair {
         if let privateKey = loadPrivateKey(), let publicKey = SecKeyCopyPublicKey(privateKey) {
-            return KeyPair(privateKey: privateKey, publicKey: publicKey)
+            return ADBKeyPair(privateKey: privateKey, publicKey: publicKey)
         }
 
         let attributes: [String: Any] = [
@@ -35,7 +39,7 @@ final class ADBKeyStore {
                 userInfo: [NSLocalizedDescriptionKey: "Không tạo được public key ADB."]
             )
         }
-        return KeyPair(privateKey: privateKey, publicKey: publicKey)
+        return ADBKeyPair(privateKey: privateKey, publicKey: publicKey)
     }
 
     private func loadPrivateKey() -> SecKey? {
