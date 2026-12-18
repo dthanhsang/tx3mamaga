@@ -1,6 +1,6 @@
 import Foundation
 import Combine
-import SwiftADB
+import Security
 
 @MainActor
 final class ADBService: ObservableObject {
@@ -14,8 +14,7 @@ final class ADBService: ObservableObject {
     @Published private(set) var logs: [ADBLogEntry] = []
 
     private let keyStore = ADBKeyStore()
-    private var connection: AdbConnection?
-    private var shellCountOnConnection = 0
+    private var client: DirectADBClient?
 
     static let muteYouTubeCommand = "pm disable --user 0 com.kingroot.kinguser/com.kingroot.common.utils.system.monitor.top.TopAppMonitorAccessibilityService && settings delete secure enabled_accessibility_services && settings put secure accessibility_enabled 0"
 
@@ -36,25 +35,16 @@ final class ADBService: ObservableObject {
         logs.reversed().map(\.formattedLine).joined(separator: "\n")
     }
 
-    private func makeConnection(host: String, port: UInt16, timeout: TimeInterval = 45) async throws -> AdbConnection {
+    private func makeClient(host: String, port: UInt16, timeout: TimeInterval = 45) async throws -> DirectADBClient {
         let keyPair = try keyStore.loadOrCreate()
-        var builder = AdbConnection.Builder()
-        _ = builder.setHost(host)
-        _ = builder.setPort(port)
-        _ = builder.setKeyPair(keyPair)
-        _ = builder.setDeviceName("ADBBox-iPhone")
-        let adb = try builder.build()
-
-        let ok = try await adb.connect(timeout: timeout, throwOnUnauthorised: false)
-        guard ok else {
-            await adb.close()
-            throw NSError(
-                domain: "ADB",
-                code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "cannot authenticate \(host):\(port)"]
-            )
-        }
-        return adb
+        let direct = DirectADBClient(
+            host: host,
+            port: port,
+            privateKey: keyPair.privateKey,
+            publicKey: keyPair.publicKey
+        )
+        try await direct.connect(timeout: timeout)
+        return direct
     }
 
     @discardableResult
@@ -74,7 +64,7 @@ final class ADBService: ObservableObject {
 
         let targetAddress = "\(cleanHost):\(box.port)"
 
-        if let current = connectedBox, current.address == targetAddress, connection != nil {
+        if let current = connectedBox, current.address == targetAddress, let client, client.isConnected {
             log(.command, "adb connect \(targetAddress)", command: "adb connect \(targetAddress)")
             log(.output, "already connected to \(targetAddress)")
             liveBoxOutput = "C:\\> adb connect \(targetAddress)\nalready connected to \(targetAddress)"
@@ -90,19 +80,17 @@ final class ADBService: ObservableObject {
         defer { isConnecting = false }
 
         do {
-            let adb = try await makeConnection(host: cleanHost, port: box.port, timeout: 45)
-            connection = adb
+            let direct = try await makeClient(host: cleanHost, port: box.port, timeout: 45)
+            client = direct
             connectedBox = box
-            shellCountOnConnection = 0
             statusText = "Đã kết nối · \(box.nickname)"
             let msg = "connected to \(targetAddress)"
             liveBoxOutput = "C:\\> adb connect \(targetAddress)\n\(msg)"
             log(.output, msg)
             return true
         } catch {
-            connection = nil
+            client = nil
             connectedBox = nil
-            shellCountOnConnection = 0
             statusText = "Kết nối thất bại"
             let message = Self.friendlyMessage(error, address: targetAddress)
             lastError = message
@@ -114,8 +102,8 @@ final class ADBService: ObservableObject {
 
     func disconnect(silent: Bool = false) async {
         let prevAddress = connectedBox?.address
-        if let connection {
-            await connection.close()
+        if let client {
+            client.close()
             if !silent {
                 log(.command, "adb disconnect", command: "adb disconnect")
                 let msg = prevAddress.map { "disconnected \($0)" } ?? "disconnected everything"
@@ -123,15 +111,14 @@ final class ADBService: ObservableObject {
                 liveBoxOutput = "C:\\> adb disconnect\n\(msg)"
             }
         }
-        connection = nil
+        client = nil
         connectedBox = nil
-        shellCountOnConnection = 0
         if !silent {
             statusText = "Chưa kết nối"
         }
     }
 
-    /// Phím tắt Tắt tiếng YouTube đọc (bỏ qua B1 nếu đã kết nối, chạy nguyên 1 dòng lệnh giống trên Windows CMD)
+    /// Phím tắt Tắt tiếng YouTube đọc (bỏ qua B1 nếu đã kết nối, chạy nguyên 1 dòng lệnh giống hệt Windows CMD)
     @discardableResult
     func runMuteYouTubeReading(targetBox: AndroidBox?) async -> Bool {
         if connectedBox == nil {
@@ -164,21 +151,6 @@ final class ADBService: ObservableObject {
         let succeeded: Bool
     }
 
-    /// Luôn đảm bảo mở phiên ADB sạch nếu stream trước đã dùng (tránh lỗi chỉ gửi được 1 lần trên SwiftADB)
-    private func ensureFreshConnection(for box: AndroidBox) async throws -> AdbConnection {
-        if let current = connection, shellCountOnConnection == 0 {
-            return current
-        }
-        if let old = connection {
-            await old.close()
-            connection = nil
-        }
-        let fresh = try await makeConnection(host: box.host, port: box.port, timeout: 15)
-        connection = fresh
-        shellCountOnConnection = 0
-        return fresh
-    }
-
     private func runRawShell(_ command: String, recordHistory: Bool) async -> RawShellResult? {
         guard let box = connectedBox else {
             let msg = "error: no devices/emulators found"
@@ -199,71 +171,26 @@ final class ADBService: ObservableObject {
         log(.command, cmdDisplay, command: cmdDisplay)
         defer { isExecuting = false }
 
-        // Gửi trực tiếp lệnh sạch xuống Android adbd (không bọc subshell / không dùng dấu ngoặc kép ")
-        let safeCommand = command.replacingOccurrences(of: "\"", with: "'")
-
         do {
-            let outputText = try await sendShellOnce(box: box, command: safeCommand)
-            let elapsedMs = Int(Date().timeIntervalSince(start) * 1000)
-            let cleaned = outputText.trimmingCharacters(in: .whitespacesAndNewlines)
-            let hasError = Self.looksLikeError(cleaned)
-            let succeeded = !hasError
-
-            let displayOutput = cleaned.isEmpty
-                ? "(OK — lệnh đã thực thi, không có văn bản trả về)"
-                : cleaned
-
-            liveBoxOutput = "C:\\> \(cmdDisplay)\n\(displayOutput)"
-
-            if recordHistory {
-                commandHistory.insert(
-                    CommandEntry(
-                        command: command,
-                        output: displayOutput,
-                        succeeded: succeeded,
-                        exitCode: nil,
-                        durationMs: elapsedMs
-                    ),
-                    at: 0
-                )
-                if commandHistory.count > 60 { commandHistory.removeSubrange(60...) }
+            let activeClient: DirectADBClient
+            if let existing = client, existing.isConnected {
+                activeClient = existing
+            } else {
+                let fresh = try await makeClient(host: box.host, port: box.port, timeout: 15)
+                client = fresh
+                activeClient = fresh
             }
-
-            log(succeeded ? .output : .error, "\(displayOutput)\n[\(elapsedMs) ms]")
-            return RawShellResult(output: cleaned, succeeded: succeeded)
+            let outputText = try await activeClient.executeShell(command, timeout: 20)
+            return finishSuccess(command: command, cmdDisplay: cmdDisplay, outputText: outputText, start: start, recordHistory: recordHistory)
         } catch {
-            // Thử kết nối lại 1 lần duy nhất nếu socket cũ bị Box đóng đột ngột
+            // Tự kết nối lại 1 lần nếu Box đóng socket TCP cũ
             do {
-                if let old = connection {
-                    await old.close()
-                    connection = nil
-                }
-                shellCountOnConnection = 0
-                let outputText = try await sendShellOnce(box: box, command: safeCommand)
-                let elapsedMs = Int(Date().timeIntervalSince(start) * 1000)
-                let cleaned = outputText.trimmingCharacters(in: .whitespacesAndNewlines)
-                let hasError = Self.looksLikeError(cleaned)
-                let succeeded = !hasError
-                let displayOutput = cleaned.isEmpty
-                    ? "(OK — lệnh đã thực thi, không có văn bản trả về)"
-                    : cleaned
-
-                liveBoxOutput = "C:\\> \(cmdDisplay)\n\(displayOutput)"
-                if recordHistory {
-                    commandHistory.insert(
-                        CommandEntry(
-                            command: command,
-                            output: displayOutput,
-                            succeeded: succeeded,
-                            exitCode: nil,
-                            durationMs: elapsedMs
-                        ),
-                        at: 0
-                    )
-                    if commandHistory.count > 60 { commandHistory.removeSubrange(60...) }
-                }
-                log(succeeded ? .output : .error, "\(displayOutput)\n[\(elapsedMs) ms]")
-                return RawShellResult(output: cleaned, succeeded: succeeded)
+                client?.close()
+                client = nil
+                let fresh = try await makeClient(host: box.host, port: box.port, timeout: 15)
+                client = fresh
+                let outputText = try await fresh.executeShell(command, timeout: 20)
+                return finishSuccess(command: command, cmdDisplay: cmdDisplay, outputText: outputText, start: start, recordHistory: recordHistory)
             } catch let retryError {
                 let elapsedMs = Int(Date().timeIntervalSince(start) * 1000)
                 let message = Self.friendlyMessage(retryError, address: box.address)
@@ -271,13 +198,7 @@ final class ADBService: ObservableObject {
                 liveBoxOutput = "C:\\> \(cmdDisplay)\n\(message)"
                 if recordHistory {
                     commandHistory.insert(
-                        CommandEntry(
-                            command: command,
-                            output: message,
-                            succeeded: false,
-                            exitCode: nil,
-                            durationMs: elapsedMs
-                        ),
+                        CommandEntry(command: command, output: message, succeeded: false, exitCode: nil, durationMs: elapsedMs),
                         at: 0
                     )
                 }
@@ -287,33 +208,34 @@ final class ADBService: ObservableObject {
         }
     }
 
-    private func sendShellOnce(box: AndroidBox, command: String) async throws -> String {
-        let adb = try await ensureFreshConnection(for: box)
-        shellCountOnConnection += 1
+    private func finishSuccess(
+        command: String,
+        cmdDisplay: String,
+        outputText: String,
+        start: Date,
+        recordHistory: Bool
+    ) -> RawShellResult {
+        let elapsedMs = Int(Date().timeIntervalSince(start) * 1000)
+        let cleaned = outputText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasError = Self.looksLikeError(cleaned)
+        let succeeded = !hasError
 
-        let args = Self.shellArgs(for: command)
-        let stream = try await adb.open(service: .shell, args: args)
-        var rawData = Data()
-        let deadline = Date().addingTimeInterval(12)
+        let displayOutput = cleaned.isEmpty
+            ? "(OK — lệnh đã thực thi, không có văn bản trả về)"
+            : cleaned
 
-        while Date() < deadline {
-            do {
-                let chunk = try await stream.read()
-                if chunk.isEmpty { break }
-                rawData.append(chunk)
-                if rawData.count > 1_000_000 { break }
-            } catch {
-                if !(await stream.getIsClosed()) && rawData.isEmpty {
-                    try? await stream.close()
-                    throw error
-                }
-                break
-            }
-            if await stream.getIsClosed() { break }
+        liveBoxOutput = "C:\\> \(cmdDisplay)\n\(displayOutput)"
+
+        if recordHistory {
+            commandHistory.insert(
+                CommandEntry(command: command, output: displayOutput, succeeded: succeeded, exitCode: nil, durationMs: elapsedMs),
+                at: 0
+            )
+            if commandHistory.count > 60 { commandHistory.removeSubrange(60...) }
         }
-        try? await stream.close()
 
-        return String(data: rawData, encoding: .utf8) ?? ""
+        log(succeeded ? .output : .error, "\(displayOutput)\n[\(elapsedMs) ms]")
+        return RawShellResult(output: cleaned, succeeded: succeeded)
     }
 
     private static func looksLikeError(_ text: String) -> Bool {
@@ -331,47 +253,6 @@ final class ADBService: ObservableObject {
         return patterns.contains { text.localizedCaseInsensitiveContains($0) }
     }
 
-
-    /// Tách tham số đúng theo cách SwiftADB dựng lệnh inline shell:
-    /// - SwiftADB tự bọc phần tử chứa khoảng trắng bằng dấu "..." (và cấm dấu " bên trong).
-    /// - Nếu truyền nguyên 1 chuỗi args: [cmd], /system/bin/sh sẽ coi cả câu lệnh là 1 tên file -> lỗi "not found".
-    private static func shellArgs(for command: String) -> [String] {
-        let clean = command
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "\"", with: "'")
-
-        let shellOperators = ["&&", "||", ";", "|", ">", "<", "$("]
-        if shellOperators.contains(where: { clean.contains($0) }) {
-            return ["sh", "-c", clean]
-        }
-
-        let tokens = tokenize(clean)
-        return tokens.isEmpty ? [clean] : tokens
-    }
-
-    private static func tokenize(_ input: String) -> [String] {
-        var result: [String] = []
-        var current = ""
-        var inSingleQuote = false
-
-        for ch in input {
-            if ch == "'" {
-                inSingleQuote.toggle()
-            } else if ch.isWhitespace && !inSingleQuote {
-                if !current.isEmpty {
-                    result.append(current)
-                    current = ""
-                }
-            } else {
-                current.append(ch)
-            }
-        }
-        if !current.isEmpty {
-            result.append(current)
-        }
-        return result
-    }
-
     private static func normalizedShellCommand(_ value: String) -> String {
         var command = value.trimmingCharacters(in: .whitespacesAndNewlines)
         if command.hasPrefix("adb shell ") {
@@ -379,7 +260,6 @@ final class ADBService: ObservableObject {
         } else if command == "adb shell" {
             return ""
         } else if command.hasPrefix("adb ") {
-            // Người dùng dán nhầm "adb getprop ..." thay vì "adb shell getprop ..."
             let rest = String(command.dropFirst("adb ".count)).trimmingCharacters(in: .whitespacesAndNewlines)
             let knownShellPrefixes = ["getprop", "setprop", "settings", "pm ", "am ", "dumpsys", "echo", "ls", "cat", "rm ", "reboot", "input "]
             if knownShellPrefixes.contains(where: { rest.hasPrefix($0) }) {
@@ -392,7 +272,7 @@ final class ADBService: ObservableObject {
             command.removeLast()
             command = command.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        return command.replacingOccurrences(of: "\"", with: "'")
+        return command
     }
 
     private static func friendlyMessage(_ error: Error, address: String) -> String {

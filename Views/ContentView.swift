@@ -165,6 +165,7 @@ struct ContentView: View {
                     adb.log(.info, "Sẵn sàng. Dải mặc định: \(scanner.subnetPrefix).x.")
                 }
             }
+            Task { _ = await locationService.requestCurrentLocation() }
         }
         .alert("Đổi tên thiết bị", isPresented: Binding(
             get: { renamingBox != nil },
@@ -281,25 +282,21 @@ struct ContentView: View {
         }
     }
 
-    private func captureLocationForBox(_ box: AndroidBox) {
-        Task {
-            if let loc = await locationService.requestCurrentLocation() {
-                store.updateLocation(for: box, latitude: loc.latitude, longitude: loc.longitude, address: loc.address)
-                adb.log(.info, "Đã gắn vị trí cho \(box.nickname): \(loc.address ?? String(format: "%.5f, %.5f", loc.latitude, loc.longitude))")
-            } else {
-                showNotice("Không lấy được vị trí", locationService.statusMessage)
-            }
-        }
-    }
-
     private func connectAndTrack(_ box: AndroidBox) {
         var boxToSave = box
-        if boxToSave.latitude == nil, let lat = locationService.lastLatitude, let lon = locationService.lastLongitude {
+        if let lat = locationService.lastLatitude, let lon = locationService.lastLongitude {
             boxToSave.latitude = lat
             boxToSave.longitude = lon
-            boxToSave.locationName = locationService.lastAddress
+            if let addr = locationService.lastAddress, !addr.isEmpty {
+                boxToSave.locationName = addr
+            }
         }
         store.upsert(boxToSave)
+        Task {
+            if let loc = await locationService.requestCurrentLocation() {
+                store.updateLocation(for: boxToSave, latitude: loc.latitude, longitude: loc.longitude, address: loc.address)
+            }
+        }
         Task {
             let ok = await adb.connect(to: boxToSave)
             if ok { selectedTab = .command }
@@ -414,7 +411,6 @@ struct ContentView: View {
     @ViewBuilder
     private var connectTabContent: some View {
         quickShortcutRow
-        locationStripCard
         lanScannerCard
         manualIPCard
         if !scanner.results.isEmpty {
@@ -438,35 +434,6 @@ struct ContentView: View {
             }
             Spacer(minLength: 8)
             muteYouTubePillButton
-        }
-        .fbCardStyle()
-    }
-
-    private var locationStripCard: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "location.fill")
-                .font(.system(size: 13, weight: .bold))
-                .foregroundColor(locationService.hasLocation ? FBTheme.green : FBTheme.blue)
-
-            Text(locationService.shortSummary)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundColor(FBTheme.textPrimary)
-                .lineLimit(1)
-
-            Spacer(minLength: 6)
-
-            Button {
-                Task { _ = await locationService.requestCurrentLocation() }
-            } label: {
-                Text(locationService.isLocating ? "Đang lấy…" : "Định vị")
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundColor(FBTheme.blue)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(FBTheme.blueSoft)
-                    .clipShape(Capsule())
-            }
-            .disabled(locationService.isLocating)
         }
         .fbCardStyle()
     }
@@ -749,18 +716,6 @@ struct ContentView: View {
                     }
 
                     HStack(spacing: 8) {
-                        Button {
-                            captureLocationForBox(box)
-                        } label: {
-                            Label("Gắn GPS", systemImage: "location.fill")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundColor(FBTheme.blue)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 5)
-                                .background(FBTheme.blueSoft)
-                                .clipShape(Capsule())
-                        }
-
                         if let url = box.mapsURL {
                             Button {
                                 UIApplication.shared.open(url)
