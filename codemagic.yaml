@@ -1,26 +1,49 @@
 workflows:
-  ios-swift-unsigned:
-    name: iOS Swift Unsigned Build
-    max_build_duration: 60
+  adbbox-unsigned-ipa:
+    name: ADB BOX Unsigned IPA (Không cần ký)
+    max_build_duration: 30
+    instance_type: mac_mini_m2
     environment:
+      vars:
+        PROJECT_PATH: androidbox.xcodeproj
+        XCODE_SCHEME: androidbox
+        BUNDLE_ID: com.dts.androidbox
+        MARKETING_VERSION: 1.0.0
       xcode: latest
     scripts:
-      - name: Build .app without code signing
+      - name: Resolve Swift packages
         script: |
+          set -euo pipefail
+          xcodebuild -resolvePackageDependencies \
+            -project "$PROJECT_PATH" \
+            -scheme "$XCODE_SCHEME"
+      - name: Build unsigned Release app (arm64 iOS)
+        script: |
+          set -euo pipefail
+          rm -rf build
           xcodebuild build \
-            -project "tx3mamaga.xcodeproj" \
-            -scheme "tx3mamaga" \
+            -project "$PROJECT_PATH" \
+            -scheme "$XCODE_SCHEME" \
             -configuration Release \
             -sdk iphoneos \
-            CODE_SIGN_IDENTITY="" \
-            CODE_SIGNING_REQUIRED=NO \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID" \
+            MARKETING_VERSION="$MARKETING_VERSION" \
+            CURRENT_PROJECT_VERSION="${PROJECT_BUILD_NUMBER:-1}" \
             CODE_SIGNING_ALLOWED=NO \
-            CONFIGURATION_BUILD_DIR="$CM_BUILD_DIR/build_output"
-      - name: Package IPA
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=NO
+      - name: Đóng gói file IPA không ký
         script: |
-          mkdir -p "$CM_BUILD_DIR/ipa/Payload"
-          cp -r "$CM_BUILD_DIR/build_output/"*.app "$CM_BUILD_DIR/ipa/Payload/"
-          cd "$CM_BUILD_DIR/ipa"
-          zip -r tx3mamaga.ipa Payload
+          set -euo pipefail
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/${XCODE_SCHEME}.app"
+          test -d "$APP_PATH"
+          mkdir -p build/ipa/Payload
+          cp -R "$APP_PATH" build/ipa/Payload/
+          (cd build/ipa && zip -qry ADB-BOX-unsigned.ipa Payload)
+          ls -lh build/ipa/ADB-BOX-unsigned.ipa
     artifacts:
-      - $CM_BUILD_DIR/ipa/*.ipa
+      - build/ipa/*.ipa
+      - /tmp/xcodebuild_logs/*.log
