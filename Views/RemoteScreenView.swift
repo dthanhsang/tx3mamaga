@@ -139,19 +139,43 @@ struct RemoteScreenView: View {
             }
 
             if stream.isStreaming {
+                let fpsColor: Color = stream.fps >= 40 ? .green : (stream.fps >= 20 ? .orange : .red)
                 HStack(spacing: 5) {
                     Circle()
-                        .fill(Color.green)
+                        .fill(fpsColor)
                         .frame(width: 7, height: 7)
-                    Text("\(box.displayTitle) · \(stream.fps) FPS")
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .foregroundColor(.white)
+                    Text("\(stream.fps) FPS")
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        .foregroundColor(fpsColor)
                         .lineLimit(1)
                 }
-                .padding(.horizontal, 10)
+                .padding(.horizontal, 9)
                 .padding(.vertical, 6)
-                .background(Color.black.opacity(0.6))
+                .background(Color.black.opacity(0.65))
                 .clipShape(Capsule())
+
+                Menu {
+                    ForEach(ScrcpyQualityPreset.allCases) { preset in
+                        Button {
+                            stream.switchQuality(preset, box: box)
+                        } label: {
+                            HStack {
+                                Text(preset.rawValue)
+                                if stream.quality == preset {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    Text(stream.quality.rawValue)
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 6)
+                        .background(Color.black.opacity(0.65))
+                        .clipShape(Capsule())
+                }
             }
 
             Spacer()

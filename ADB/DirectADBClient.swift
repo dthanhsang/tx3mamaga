@@ -51,7 +51,8 @@ final class DirectADBClient {
     private let port: UInt16
     private let privateKey: SecKey
     private let publicKey: SecKey
-    private let queue = DispatchQueue(label: "adbbox.direct.adb")
+    private let queue = DispatchQueue(label: "adbbox.direct.adb", qos: .userInteractive)
+    private var readBuffer = Data()
     private var connection: NWConnection?
     private let stateLock = NSLock()
     private var nextLocalId: UInt32 = 1
@@ -79,7 +80,10 @@ final class DirectADBClient {
             throw Self.makeError("Cổng ADB không hợp lệ: \(port)")
         }
 
-        let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: .tcp)
+        let tcpOptions = NWProtocolTCP.Options()
+        tcpOptions.noDelay = true
+        let params = NWParameters(tls: nil, tcp: tcpOptions)
+        let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
         connection = conn
         try await waitReady(conn, timeout: min(timeout, 12))
 
@@ -434,6 +438,26 @@ final class DirectADBClient {
     }
 
     /// Mở luồng bất kỳ (vd: `shell:CLASSPATH=... app_process ...` hoặc `localabstract:scrcpy`)
+    func writeChannelData(destination: String, timeout: TimeInterval = 10) async throws -> (write: (Data) -> Void, close: () -> Void) {
+        let stream = try await openStream(destination, timeout: timeout)
+        let writeFn: (Data) -> Void = { [weak self] data in
+            guard let self, self.isConnected, !stream.closed else { return }
+            Task {
+                try? await self.sendPacket(
+                    command: Self.cmdWRTE,
+                    arg0: stream.localId,
+                    arg1: stream.remoteId,
+                    payload: data
+                )
+            }
+        }
+        let closeFn: () -> Void = { [weak self] in
+            guard let self else { return }
+            Task { await self.closeStream(stream) }
+        }
+        return (writeFn, closeFn)
+    }
+
     func openStreamingChannel(
         destination: String,
         timeout: TimeInterval = 10,
@@ -455,6 +479,7 @@ final class DirectADBClient {
         closeAllStreams(error: Self.makeError("Kết nối đã đóng."))
         connection?.cancel()
         connection = nil
+        readBuffer.removeAll(keepingCapacity: false)
     }
 
     // MARK: - Low-level TCP Transport
@@ -542,19 +567,19 @@ final class DirectADBClient {
             throw Self.makeError("Kết nối TCP đã đóng.")
         }
 
-        var buffer = Data(capacity: count)
         let deadline = Date().addingTimeInterval(timeout)
-
-        while buffer.count < count {
-            let needed = count - buffer.count
+        while readBuffer.count < count {
             let remaining = max(0.5, deadline.timeIntervalSinceNow)
-            let chunk = try await receiveOnce(conn: conn, minLength: 1, maxLength: needed, timeout: remaining)
+            let chunk = try await receiveOnce(conn: conn, minLength: 1, maxLength: 256 * 1024, timeout: remaining)
             if chunk.isEmpty {
                 throw Self.makeError("Kết nối bị đóng bởi thiết bị từ xa.")
             }
-            buffer.append(chunk)
+            readBuffer.append(chunk)
         }
-        return buffer
+        let result = readBuffer.prefix(count)
+        let out = Data(result)
+        readBuffer.removeFirst(count)
+        return out
     }
 
     private func receiveOnce(conn: NWConnection, minLength: Int, maxLength: Int, timeout: TimeInterval) async throws -> Data {

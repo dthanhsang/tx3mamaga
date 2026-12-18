@@ -6,6 +6,37 @@ import VideoToolbox
 import Combine
 import Security
 
+enum ScrcpyQualityPreset: String, CaseIterable, Identifiable {
+    case smooth60 = "60 FPS"
+    case hd60 = "720p 60"
+    case saver = "Tiết kiệm"
+
+    var id: String { rawValue }
+
+    var maxSize: Int {
+        switch self {
+        case .smooth60: return 1024
+        case .hd60: return 1280
+        case .saver: return 854
+        }
+    }
+
+    var bitRate: Int {
+        switch self {
+        case .smooth60: return 4_000_000
+        case .hd60: return 6_000_000
+        case .saver: return 2_000_000
+        }
+    }
+
+    var maxFPS: Int {
+        switch self {
+        case .smooth60, .hd60: return 60
+        case .saver: return 30
+        }
+    }
+}
+
 private final class AtomicStopFlag {
     private let lock = NSLock()
     private var value = false
@@ -23,9 +54,11 @@ private final class AtomicStopFlag {
     }
 }
 
-/// Bộ tách khung hình H.264 Annex-B chạy tách riêng trên serial DispatchQueue (tránh xung đột @MainActor).
+/// Bộ tách khung hình H.264 Annex-B tối ưu cho 60 FPS:
+/// - Quét start-code trực tiếp bằng `withUnsafeBytes` (không copy toàn bộ buffer sang `[UInt8]`)
+/// - Đẩy `CMSampleBuffer` thẳng vào `AVSampleBufferDisplayLayer` trên queue `.userInteractive`
 private final class H264AnnexBParser {
-    private let queue = DispatchQueue(label: "adbbox.h264.parser")
+    private let queue = DispatchQueue(label: "adbbox.h264.parser", qos: .userInteractive)
     private var annexBBuffer = Data()
     private var sps: Data?
     private var pps: Data?
@@ -35,17 +68,23 @@ private final class H264AnnexBParser {
     private var gotSPS = false
     private var gotPPS = false
     private var consumedDummyByte = false
-    private var expectDummyByte = true
+    private var reportedFirstFrame = false
     private var lastFPSDate = Date()
     private var lastStatsDate = Date()
+    private let displayLayer: AVSampleBufferDisplayLayer
 
-    var onSampleBuffer: ((CMSampleBuffer, Int?) -> Void)?
+    var onFirstFrame: (() -> Void)?
+    var onFPSUpdate: ((Int) -> Void)?
     var onStats: ((Int, Bool, Bool) -> Void)?
 
-    func reset(expectDummyByte: Bool = true) {
+    init(displayLayer: AVSampleBufferDisplayLayer) {
+        self.displayLayer = displayLayer
+    }
+
+    func reset() {
         queue.async { [weak self] in
             guard let self else { return }
-            self.annexBBuffer.removeAll(keepingCapacity: false)
+            self.annexBBuffer.removeAll(keepingCapacity: true)
             self.sps = nil
             self.pps = nil
             self.formatDescription = nil
@@ -53,8 +92,8 @@ private final class H264AnnexBParser {
             self.totalBytes = 0
             self.gotSPS = false
             self.gotPPS = false
-            self.expectDummyByte = expectDummyByte
-            self.consumedDummyByte = !expectDummyByte
+            self.consumedDummyByte = false
+            self.reportedFirstFrame = false
             self.lastFPSDate = Date()
             self.lastStatsDate = Date()
         }
@@ -63,67 +102,79 @@ private final class H264AnnexBParser {
     func append(_ chunk: Data) {
         queue.async { [weak self] in
             guard let self, !chunk.isEmpty else { return }
-            var data = chunk
-            if self.expectDummyByte && !self.consumedDummyByte {
-                // scrcpy với tunnel_forward=true + send_dummy_byte=true gửi đúng 1 byte 0x00 mở đầu
-                if data.first == 0x00 {
-                    data = Data(data.dropFirst(1))
-                }
+            if !self.consumedDummyByte {
                 self.consumedDummyByte = true
-                if data.isEmpty { return }
+                if chunk.first == 0x00 {
+                    if chunk.count == 1 { return }
+                    self.annexBBuffer.append(chunk.dropFirst(1))
+                } else {
+                    self.annexBBuffer.append(chunk)
+                }
+            } else {
+                self.annexBBuffer.append(chunk)
             }
 
-            self.totalBytes += data.count
-            self.annexBBuffer.append(data)
+            self.totalBytes += chunk.count
             self.drainBuffer()
 
-            let now = Date()
-            if now.timeIntervalSince(self.lastStatsDate) >= 0.4 {
-                self.lastStatsDate = now
-                self.onStats?(self.totalBytes, self.gotSPS, self.gotPPS)
+            if !self.reportedFirstFrame {
+                let now = Date()
+                if now.timeIntervalSince(self.lastStatsDate) >= 0.4 {
+                    self.lastStatsDate = now
+                    self.onStats?(self.totalBytes, self.gotSPS, self.gotPPS)
+                }
             }
         }
     }
 
     private func drainBuffer() {
-        let bytes = [UInt8](annexBBuffer)
-        let count = bytes.count
+        let count = annexBBuffer.count
         guard count > 4 else { return }
 
-        var startOffsets: [(offset: Int, startCodeLen: Int)] = []
-        var i = 0
-        while i + 3 < count {
-            if bytes[i] == 0 && bytes[i + 1] == 0 {
-                if bytes[i + 2] == 1 {
-                    startOffsets.append((i, 3))
-                    i += 3
-                    continue
-                } else if i + 3 < count && bytes[i + 2] == 0 && bytes[i + 3] == 1 {
-                    startOffsets.append((i, 4))
-                    i += 4
-                    continue
+        var ranges: [(start: Int, end: Int)] = []
+        var lastStart = -1
+        var lastStartCodeLen = 0
+
+        annexBBuffer.withUnsafeBytes { raw in
+            guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+            var i = 0
+            while i + 3 < count {
+                if ptr[i] == 0 && ptr[i + 1] == 0 {
+                    if ptr[i + 2] == 1 {
+                        if lastStart >= 0 {
+                            ranges.append((lastStart + lastStartCodeLen, i))
+                        }
+                        lastStart = i
+                        lastStartCodeLen = 3
+                        i += 3
+                        continue
+                    } else if ptr[i + 2] == 0 && ptr[i + 3] == 1 {
+                        if lastStart >= 0 {
+                            ranges.append((lastStart + lastStartCodeLen, i))
+                        }
+                        lastStart = i
+                        lastStartCodeLen = 4
+                        i += 4
+                        continue
+                    }
                 }
+                i += 1
             }
-            i += 1
         }
 
-        guard startOffsets.count >= 2 else {
+        guard !ranges.isEmpty, lastStart >= 0 else {
             if count > 2_000_000 {
-                annexBBuffer.removeAll(keepingCapacity: false)
+                annexBBuffer.removeAll(keepingCapacity: true)
             }
             return
         }
 
-        for idx in 0..<(startOffsets.count - 1) {
-            let nalStart = startOffsets[idx].offset + startOffsets[idx].startCodeLen
-            let nalEnd = startOffsets[idx + 1].offset
-            guard nalEnd > nalStart else { continue }
-            let nal = Data(bytes[nalStart..<nalEnd])
+        for r in ranges where r.end > r.start {
+            let nal = annexBBuffer.subdata(in: r.start..<r.end)
             handleNALUnit(nal)
         }
 
-        let keepFrom = startOffsets.last!.offset
-        annexBBuffer = Data(bytes[keepFrom..<count])
+        annexBBuffer = annexBBuffer.subdata(in: lastStart..<count)
     }
 
     private func handleNALUnit(_ nal: Data) {
@@ -148,17 +199,13 @@ private final class H264AnnexBParser {
 
     private func rebuildFormatDescriptionIfReady() {
         guard let sps, let pps else { return }
-        let spsBytes = [UInt8](sps)
-        let ppsBytes = [UInt8](pps)
-
         var newDesc: CMVideoFormatDescription?
-        let status = spsBytes.withUnsafeBufferPointer { spsBuf in
-            ppsBytes.withUnsafeBufferPointer { ppsBuf in
-                guard let spsBase = spsBuf.baseAddress, let ppsBase = ppsBuf.baseAddress else {
-                    return OSStatus(-1)
-                }
+        let status = sps.withUnsafeBytes { spsRaw -> OSStatus in
+            guard let spsBase = spsRaw.bindMemory(to: UInt8.self).baseAddress else { return -1 }
+            return pps.withUnsafeBytes { ppsRaw -> OSStatus in
+                guard let ppsBase = ppsRaw.bindMemory(to: UInt8.self).baseAddress else { return -1 }
                 let pointers: [UnsafePointer<UInt8>] = [spsBase, ppsBase]
-                let sizes: [Int] = [spsBytes.count, ppsBytes.count]
+                let sizes: [Int] = [sps.count, pps.count]
                 return CMVideoFormatDescriptionCreateFromH264ParameterSets(
                     allocator: kCFAllocatorDefault,
                     parameterSetCount: 2,
@@ -177,39 +224,36 @@ private final class H264AnnexBParser {
     private func enqueueVideoFrame(_ nal: Data) {
         guard let formatDescription else { return }
 
-        var avccLength = UInt32(nal.count).bigEndian
-        var avccData = Data(capacity: 4 + nal.count)
-        withUnsafeBytes(of: &avccLength) { avccData.append(contentsOf: $0) }
-        avccData.append(nal)
-
-        let dataLen = avccData.count
+        let totalLen = 4 + nal.count
         var blockBuffer: CMBlockBuffer?
         let bbStatus = CMBlockBufferCreateWithMemoryBlock(
             allocator: kCFAllocatorDefault,
             memoryBlock: nil,
-            blockLength: dataLen,
+            blockLength: totalLen,
             blockAllocator: kCFAllocatorDefault,
             customBlockSource: nil,
             offsetToData: 0,
-            dataLength: dataLen,
+            dataLength: totalLen,
             flags: 0,
             blockBufferOut: &blockBuffer
         )
         guard bbStatus == kCMBlockBufferNoErr, let block = blockBuffer else { return }
 
-        let copyStatus = avccData.withUnsafeBytes { rawBuf -> OSStatus in
-            guard let base = rawBuf.baseAddress else { return OSStatus(-1) }
-            return CMBlockBufferReplaceDataBytes(
-                with: base,
-                blockBuffer: block,
-                offsetIntoDestination: 0,
-                dataLength: dataLen
-            )
+        var avccLength = UInt32(nal.count).bigEndian
+        let lenStatus = withUnsafeBytes(of: &avccLength) { rawLen -> OSStatus in
+            guard let base = rawLen.baseAddress else { return -1 }
+            return CMBlockBufferReplaceDataBytes(with: base, blockBuffer: block, offsetIntoDestination: 0, dataLength: 4)
         }
-        guard copyStatus == kCMBlockBufferNoErr else { return }
+        guard lenStatus == kCMBlockBufferNoErr else { return }
+
+        let payStatus = nal.withUnsafeBytes { rawNal -> OSStatus in
+            guard let base = rawNal.baseAddress else { return -1 }
+            return CMBlockBufferReplaceDataBytes(with: base, blockBuffer: block, offsetIntoDestination: 4, dataLength: nal.count)
+        }
+        guard payStatus == kCMBlockBufferNoErr else { return }
 
         var sampleBuffer: CMSampleBuffer?
-        var sizeArray = [dataLen]
+        var sizeArray = [totalLen]
         let sbStatus = CMSampleBufferCreateReady(
             allocator: kCFAllocatorDefault,
             dataBuffer: block,
@@ -232,21 +276,31 @@ private final class H264AnnexBParser {
             )
         }
 
-        frameCountWindow += 1
-        let elapsed = Date().timeIntervalSince(lastFPSDate)
-        var measuredFPS: Int?
-        if elapsed >= 1.0 {
-            measuredFPS = Int(round(Double(frameCountWindow) / elapsed))
-            frameCountWindow = 0
-            lastFPSDate = Date()
+        // Enqueue trực tiếp trên thread giải mã để đạt độ trễ thấp nhất & ổn định 60 FPS
+        if displayLayer.status == .failed {
+            displayLayer.flush()
+        }
+        displayLayer.enqueue(sbuf)
+
+        if !reportedFirstFrame {
+            reportedFirstFrame = true
+            onFirstFrame?()
         }
 
-        onSampleBuffer?(sbuf, measuredFPS)
+        frameCountWindow += 1
+        let now = Date()
+        let elapsed = now.timeIntervalSince(lastFPSDate)
+        if elapsed >= 1.0 {
+            let measured = Int(round(Double(frameCountWindow) / elapsed))
+            frameCountWindow = 0
+            lastFPSDate = now
+            onFPSUpdate?(measured)
+        }
     }
 }
 
-/// Điều khiển trực tiếp màn hình Android Box bằng **scrcpy-server v5.1 chính chủ** (chạy tốt từ Android 5.0 đến Android 16,
-/// gồm cả Amlogic TX3mini Android 7.1) trên **1 kết nối TCP ADB duy nhất** (đa luồng `sync:`, `shell:`, `localabstract:scrcpy`).
+/// Điều khiển trực tiếp Android Box bằng **scrcpy-server v5.1** ưu tiên **60 FPS** trên 1 kết nối TCP ADB duy nhất (TCP_NODELAY)
+/// kèm kênh `shell:` tương tác giữ mở sẵn để thao tác chạm/vuốt phản hồi tức thì.
 @MainActor
 final class ScreenStreamService: ObservableObject {
     @Published private(set) var isStreaming = false
@@ -258,6 +312,7 @@ final class ScreenStreamService: ObservableObject {
     @Published private(set) var receivedKB: Int = 0
     @Published private(set) var deviceSize: CGSize = CGSize(width: 1280, height: 720)
     @Published private(set) var errorMessage: String?
+    @Published var quality: ScrcpyQualityPreset = .smooth60
 
     let displayLayer = AVSampleBufferDisplayLayer()
 
@@ -266,45 +321,41 @@ final class ScreenStreamService: ObservableObject {
     private static let scrcpyDownloadURL = URL(string: "https://github.com/Genymobile/scrcpy/releases/download/v5.1/scrcpy-server-v5.1")!
 
     private let keyStore = ADBKeyStore()
-    private let parser = H264AnnexBParser()
+    private let parser: H264AnnexBParser
     private var adbClient: DirectADBClient?
     private var closeServerChannel: (() -> Void)?
     private var closeVideoChannel: (() -> Void)?
+    private var writeControlShell: ((Data) -> Void)?
+    private var closeControlShell: (() -> Void)?
     private var streamTask: Task<Void, Never>?
-    private var controlQueue: [String] = []
-    private var isFlushingControl = false
     private let stopFlag = AtomicStopFlag()
 
     init() {
         displayLayer.videoGravity = .resizeAspect
         displayLayer.backgroundColor = UIColor.black.cgColor
+        parser = H264AnnexBParser(displayLayer: displayLayer)
 
-        parser.onSampleBuffer = { [weak self] sbuf, measuredFPS in
+        parser.onFirstFrame = { [weak self] in
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                if self.displayLayer.status == .failed {
-                    self.displayLayer.flush()
-                }
-                self.displayLayer.enqueue(sbuf)
-                if !self.hasVideoFrame {
-                    self.hasVideoFrame = true
-                    self.isConnecting = false
-                    self.isStreaming = true
-                    self.statusMessage = "scrcpy trực tiếp"
-                }
-                if let measuredFPS {
-                    self.fps = measuredFPS
-                }
+                self.hasVideoFrame = true
+                self.isConnecting = false
+                self.isStreaming = true
+                self.statusMessage = "scrcpy \(self.quality.rawValue)"
+            }
+        }
+
+        parser.onFPSUpdate = { [weak self] measured in
+            DispatchQueue.main.async { [weak self] in
+                self?.fps = measured
             }
         }
 
         parser.onStats = { [weak self] bytes, gotSPS, gotPPS in
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
+                guard let self, !self.hasVideoFrame else { return }
                 self.receivedKB = bytes / 1024
-                if !self.hasVideoFrame {
-                    self.diagnosticText = "Đã nhận \(self.receivedKB) KB · SPS:\(gotSPS ? "OK" : "…") PPS:\(gotPPS ? "OK" : "…")"
-                }
+                self.diagnosticText = "Đã nhận \(self.receivedKB) KB · SPS:\(gotSPS ? "OK" : "…") PPS:\(gotPPS ? "OK" : "…")"
             }
         }
     }
@@ -317,20 +368,19 @@ final class ScreenStreamService: ObservableObject {
         hasVideoFrame = false
         errorMessage = nil
         receivedKB = 0
-        statusMessage = "Đang khởi động scrcpy \(Self.scrcpyVersion)…"
+        let preset = quality
+        statusMessage = "Đang khởi động scrcpy \(preset.rawValue)…"
         diagnosticText = "Chuẩn bị scrcpy-server.jar…"
-        parser.reset(expectDummyByte: true)
+        parser.reset()
 
         streamTask = Task { [weak self] in
             guard let self else { return }
             do {
-                // 1. Nạp scrcpy-server.jar (ưu tiên file nhúng sẵn trong app -> Documents -> tải từ GitHub nếu có mạng)
                 let serverData = try await self.loadScrcpyServerData()
                 if self.stopFlag.isStopped { return }
 
-                // 2. Mở 1 kết nối TCP ADB DUY NHẤT (đa luồng) — tránh treo Android 7.1 Amlogic
                 self.statusMessage = "Đang kết nối ADB tới \(box.host)…"
-                self.diagnosticText = "Mở 1 kết nối TCP đa luồng…"
+                self.diagnosticText = "Mở kết nối TCP_NODELAY…"
                 let keyPair = try self.keyStore.loadOrCreate()
                 let client = DirectADBClient(
                     host: box.host,
@@ -345,33 +395,33 @@ final class ScreenStreamService: ObservableObject {
                 }
                 self.adbClient = client
 
-                // 3. Lấy độ phân giải thật của Box
                 if let sizeOut = try? await client.executeShell("wm size", timeout: 5),
                    let parsed = Self.parseWMSize(sizeOut) {
                     self.deviceSize = parsed
                 }
 
-                // 4. Đẩy scrcpy-server.jar lên Box nếu chưa có hoặc khác dung lượng
                 let existingSizeText = (try? await client.executeShell("wc -c < \(Self.scrcpyRemotePath) 2>/dev/null || echo 0", timeout: 5)) ?? "0"
                 let existingSize = Int(existingSizeText.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
                 if existingSize != serverData.count {
                     self.statusMessage = "Đang đẩy scrcpy-server lên Box…"
                     self.diagnosticText = "adb push \(serverData.count / 1024) KB…"
                     try await client.pushFile(data: serverData, remotePath: Self.scrcpyRemotePath)
-                } else {
-                    self.diagnosticText = "scrcpy-server đã sẵn sàng trên Box"
                 }
                 if self.stopFlag.isStopped { return }
 
-                // 5. Dọn phiên scrcpy cũ (nếu có) và khởi chạy scrcpy-server v5.1
+                // Mở sẵn 1 shell tương tác để gửi lệnh chạm/vuốt/phím tức thì (không spawn sh mỗi lần chạm!)
+                if let ctrl = try? await client.writeChannelData(destination: "shell:", timeout: 6) {
+                    self.writeControlShell = ctrl.write
+                    self.closeControlShell = ctrl.close
+                }
+
                 _ = try? await client.executeShell("pkill -f com.genymobile.scrcpy.Server 2>/dev/null || true", timeout: 4)
-                try? await Task.sleep(nanoseconds: 120_000_000)
+                try? await Task.sleep(nanoseconds: 100_000_000)
 
-                let launchCmd = "shell:CLASSPATH=\(Self.scrcpyRemotePath) app_process / com.genymobile.scrcpy.Server \(Self.scrcpyVersion) tunnel_forward=true audio=false control=false video_codec=h264 max_size=1280 video_bit_rate=2500000 max_fps=30 send_device_meta=false send_codec_meta=false send_frame_meta=false send_dummy_byte=true cleanup=true"
+                // Tối ưu 60 FPS + giảm độ trễ i-frame cho LAN
+                let launchCmd = "shell:CLASSPATH=\(Self.scrcpyRemotePath) app_process / com.genymobile.scrcpy.Server \(Self.scrcpyVersion) tunnel_forward=true audio=false control=false video_codec=h264 max_size=\(preset.maxSize) video_bit_rate=\(preset.bitRate) max_fps=\(preset.maxFPS) video_codec_options=i-frame-interval=1 send_device_meta=false send_codec_meta=false send_frame_meta=false send_dummy_byte=true cleanup=true"
 
-                self.statusMessage = "Đang chạy scrcpy-server trên Box…"
-                self.diagnosticText = "Khởi chạy app_process scrcpy \(Self.scrcpyVersion)…"
-
+                self.statusMessage = "Đang chạy scrcpy \(preset.rawValue)…"
                 self.closeServerChannel = try await client.openStreamingChannel(
                     destination: launchCmd,
                     timeout: 10,
@@ -387,12 +437,11 @@ final class ScreenStreamService: ObservableObject {
                     }
                 )
 
-                // 6. Chờ và mở socket `localabstract:scrcpy` ngay trên CÙNG kết nối TCP
                 let h264Parser = self.parser
                 var openedVideo = false
                 for attempt in 1...40 {
                     if self.stopFlag.isStopped { return }
-                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    try? await Task.sleep(nanoseconds: 200_000_000)
                     do {
                         self.closeVideoChannel = try await client.openStreamingChannel(
                             destination: "localabstract:scrcpy",
@@ -413,7 +462,7 @@ final class ScreenStreamService: ObservableObject {
                         self.statusMessage = "Đã nối scrcpy, chờ khung hình…"
                         break
                     } catch {
-                        if attempt % 4 == 0 && !self.hasVideoFrame {
+                        if attempt % 5 == 0 && !self.hasVideoFrame {
                             self.diagnosticText = "Đang chờ scrcpy-server mở socket (\(attempt)/40)…"
                         }
                     }
@@ -434,6 +483,12 @@ final class ScreenStreamService: ObservableObject {
         }
     }
 
+    func switchQuality(_ preset: ScrcpyQualityPreset, box: AndroidBox) {
+        guard quality != preset else { return }
+        quality = preset
+        start(box: box)
+    }
+
     func stop() {
         stopFlag.set(true)
         streamTask?.cancel()
@@ -442,16 +497,17 @@ final class ScreenStreamService: ObservableObject {
         closeVideoChannel = nil
         closeServerChannel?()
         closeServerChannel = nil
+        closeControlShell?()
+        closeControlShell = nil
+        writeControlShell = nil
         adbClient?.close()
         adbClient = nil
-        controlQueue.removeAll()
-        isFlushingControl = false
         isStreaming = false
         isConnecting = false
         hasVideoFrame = false
         fps = 0
         receivedKB = 0
-        parser.reset(expectDummyByte: true)
+        parser.reset()
         displayLayer.flushAndRemoveImage()
         statusMessage = "Đã thoát điều khiển"
     }
@@ -459,14 +515,12 @@ final class ScreenStreamService: ObservableObject {
     // MARK: - Nạp scrcpy-server.jar
 
     private func loadScrcpyServerData() async throws -> Data {
-        // 1. Ưu tiên file scrcpy-server.jar đã được Codemagic tải và nhúng sẵn vào app
         if let bundleURL = Bundle.main.url(forResource: "scrcpy-server", withExtension: "jar"),
            let data = try? Data(contentsOf: bundleURL),
            data.count > 100_000 {
             return data
         }
 
-        // 2. Bộ nhớ đệm trên iPhone
         let cacheURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?
             .appendingPathComponent("scrcpy-server-\(Self.scrcpyVersion).jar")
         if let cacheURL,
@@ -475,14 +529,13 @@ final class ScreenStreamService: ObservableObject {
             return data
         }
 
-        // 3. Tự tải từ GitHub chính chủ nếu iPhone có Internet (4G/Wi-Fi)
         diagnosticText = "Đang tải scrcpy-server v\(Self.scrcpyVersion) (717 KB)…"
         let (downloaded, response) = try await URLSession.shared.data(from: Self.scrcpyDownloadURL)
         guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode), downloaded.count > 100_000 else {
             throw NSError(
                 domain: "ADBBOX.scrcpy",
                 code: -3,
-                userInfo: [NSLocalizedDescriptionKey: "Chưa có scrcpy-server.jar trong app và không tải được từ GitHub. Hãy build lại qua Codemagic hoặc bật 4G/Internet 1 lần để app tải 717 KB."]
+                userInfo: [NSLocalizedDescriptionKey: "Chưa có scrcpy-server.jar trong app và không tải được từ GitHub."]
             )
         }
         if let cacheURL {
@@ -491,25 +544,25 @@ final class ScreenStreamService: ObservableObject {
         return downloaded
     }
 
-    // MARK: - Điều khiển cảm ứng & phím (chạy đa luồng trên CÙNG 1 kết nối TCP)
+    // MARK: - Điều khiển tức thì qua shell tương tác giữ mở sẵn
 
     func sendTap(normalized point: CGPoint) {
         let x = max(0, min(Int(deviceSize.width) - 1, Int(point.x * deviceSize.width)))
         let y = max(0, min(Int(deviceSize.height) - 1, Int(point.y * deviceSize.height)))
-        enqueueControl("input tap \(x) \(y)")
+        sendInstantCommand("input tap \(x) \(y)")
     }
 
-    func sendSwipe(from start: CGPoint, to end: CGPoint, durationMs: Int = 220) {
+    func sendSwipe(from start: CGPoint, to end: CGPoint, durationMs: Int = 180) {
         let x1 = max(0, min(Int(deviceSize.width) - 1, Int(start.x * deviceSize.width)))
         let y1 = max(0, min(Int(deviceSize.height) - 1, Int(start.y * deviceSize.height)))
         let x2 = max(0, min(Int(deviceSize.width) - 1, Int(end.x * deviceSize.width)))
         let y2 = max(0, min(Int(deviceSize.height) - 1, Int(end.y * deviceSize.height)))
-        let dur = max(80, min(1200, durationMs))
-        enqueueControl("input swipe \(x1) \(y1) \(x2) \(y2) \(dur)")
+        let dur = max(60, min(1000, durationMs))
+        sendInstantCommand("input swipe \(x1) \(y1) \(x2) \(y2) \(dur)")
     }
 
     func sendKey(_ keyCode: Int) {
-        enqueueControl("input keyevent \(keyCode)")
+        sendInstantCommand("input keyevent \(keyCode)")
     }
 
     func sendText(_ text: String) {
@@ -521,26 +574,17 @@ final class ScreenStreamService: ObservableObject {
             .replacingOccurrences(of: "\"", with: "\\\"")
             .replacingOccurrences(of: "'", with: "\\'")
             .replacingOccurrences(of: "&", with: "\\&")
-        enqueueControl("input text \"\(escaped)\"")
+        sendInstantCommand("input text \"\(escaped)\"")
     }
 
-    private func enqueueControl(_ command: String) {
-        if controlQueue.count > 12 {
-            controlQueue.removeFirst(controlQueue.count - 12)
+    private func sendInstantCommand(_ cmd: String) {
+        if let write = writeControlShell {
+            write(Data((cmd + "\n").utf8))
+            return
         }
-        controlQueue.append(command)
-        guard !isFlushingControl else { return }
-        isFlushingControl = true
-
-        Task { [weak self] in
-            guard let self else { return }
-            defer { self.isFlushingControl = false }
-            while !self.stopFlag.isStopped, !self.controlQueue.isEmpty {
-                let cmd = self.controlQueue.removeFirst()
-                if let client = self.adbClient, client.isConnected {
-                    _ = try? await client.executeShell(cmd, timeout: 4)
-                }
-            }
+        guard let client = adbClient, client.isConnected else { return }
+        Task {
+            _ = try? await client.executeShell(cmd, timeout: 3)
         }
     }
 

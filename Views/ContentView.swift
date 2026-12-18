@@ -9,6 +9,7 @@ private enum DockTab: String, CaseIterable, Identifiable {
     case remote = "Remote"
     case install = "Lắp đặt"
     case backup = "Sao lưu"
+    case about = "Giới thiệu"
 
     var id: String { rawValue }
 
@@ -19,6 +20,7 @@ private enum DockTab: String, CaseIterable, Identifiable {
         case .remote: return "display"
         case .install: return "wrench.and.screwdriver.fill"
         case .backup: return "externaldrive.fill"
+        case .about: return "info.circle.fill"
         }
     }
 }
@@ -268,6 +270,8 @@ struct ContentView: View {
                             installTabContent
                         case .backup:
                             backupTabContent
+                        case .about:
+                            aboutTabContent
                         }
                     }
                     .padding(.horizontal, 14)
@@ -595,7 +599,7 @@ struct ContentView: View {
                         Image(systemName: tab.icon)
                             .font(.system(size: 15, weight: active ? .bold : .medium))
                         Text(tab.rawValue)
-                            .font(.system(size: 10, weight: active ? .bold : .semibold))
+                            .font(.system(size: 9, weight: active ? .bold : .semibold))
                             .lineLimit(1)
                     }
                     .foregroundColor(active ? FBTheme.blue : FBTheme.textSecondary)
@@ -2145,6 +2149,101 @@ struct ContentView: View {
             }
             .fbCardStyle()
         }
+    }
+
+    // MARK: - Tab 6: Giới thiệu & Bản quyền (DTS@2026)
+
+    @ViewBuilder
+    private var aboutTabContent: some View {
+        VStack(spacing: 10) {
+            ZStack {
+                Circle()
+                    .fill(FBTheme.blue)
+                    .frame(width: 68, height: 68)
+                Image(systemName: "tv.and.mediabox.fill")
+                    .font(.system(size: 30, weight: .bold))
+                    .foregroundColor(.white)
+            }
+
+            Text("ADB BOX")
+                .font(.system(size: 22, weight: .bold))
+                .foregroundColor(FBTheme.blue)
+
+            Text("Phiên bản 1.0.0 · Bản dựng chuyên dụng iOS")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundColor(FBTheme.textSecondary)
+
+            Text("© 2026 DTS@2026")
+                .font(.system(size: 13, weight: .bold, design: .monospaced))
+                .foregroundColor(FBTheme.blue)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .background(FBTheme.blueSoft)
+                .clipShape(Capsule())
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 10)
+        .fbCardStyle()
+
+        VStack(alignment: .leading, spacing: 8) {
+            Label("Giới thiệu ứng dụng", systemImage: "app.badge.fill")
+                .font(.system(size: 15, weight: .bold))
+                .foregroundColor(FBTheme.textPrimary)
+
+            Text("ADB BOX là công cụ kỹ thuật trên iPhone giúp quét mạng LAN, kết nối ADB TCP/IP trực tiếp tới Android Box, gửi lệnh nhanh, điều khiển màn hình trực tiếp bằng scrcpy v5.1 (ưu tiên 60 FPS), quản lý lịch sử lắp đặt và xuất báo cáo Excel tiện lợi.")
+                .font(.system(size: 13))
+                .foregroundColor(FBTheme.textPrimary)
+                .lineSpacing(3)
+        }
+        .fbCardStyle()
+
+        VStack(alignment: .leading, spacing: 8) {
+            Label("Tính năng nổi bật", systemImage: "sparkles")
+                .font(.system(size: 15, weight: .bold))
+                .foregroundColor(FBTheme.textPrimary)
+
+            aboutFeatureRow(icon: "wifi", color: FBTheme.blue, title: "Quét LAN & ADB thuần Swift", desc: "Kết nối nhanh, không phụ thuộc thư viện ngoài, hỗ trợ đa luồng 1 socket TCP.")
+            aboutFeatureRow(icon: "barcode", color: FBTheme.green, title: "Nhận diện MAC & giữ tên bền vững", desc: "Tự lấy MAC làm tên mặc định, lưu vĩnh viễn khi đổi tên và không mất Box cũ khi đổi mạng.")
+            aboutFeatureRow(icon: "display", color: FBTheme.blue, title: "Remote scrcpy v5.1 (60 FPS)", desc: "Phát trực tiếp màn hình H.264, xoay ngang toàn màn hình, thao tác chạm/vuốt tức thì.")
+            aboutFeatureRow(icon: "wrench.and.screwdriver.fill", color: FBTheme.amber, title: "Quản lý Lắp đặt & Quét OCR MAC", desc: "Chụp ảnh nhãn tự điền MAC, chọn 4 dịch vụ, lưu GPS & xuất Excel riêng biệt.")
+            aboutFeatureRow(icon: "map.fill", color: FBTheme.green, title: "Bản đồ kép & Sao lưu JSON", desc: "Hiển thị riêng hoặc gộp chung điểm ADB và Lắp đặt; sao lưu khôi phục dễ dàng khi xoá app.")
+        }
+        .fbCardStyle()
+
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Thông tin bản quyền", systemImage: "c.circle.fill")
+                .font(.system(size: 15, weight: .bold))
+                .foregroundColor(FBTheme.textPrimary)
+
+            Text("Bản quyền thuộc về DTS@2026.")
+                .font(.system(size: 14, weight: .bold))
+                .foregroundColor(FBTheme.textPrimary)
+            Text("Mọi quyền đối với giao diện, mã nguồn tùy biến, quy trình nghiệp vụ ADB BOX và báo cáo được bảo lưu bởi DTS@2026.")
+                .font(.system(size: 12))
+                .foregroundColor(FBTheme.textSecondary)
+                .lineSpacing(2)
+        }
+        .fbCardStyle()
+    }
+
+    private func aboutFeatureRow(icon: String, color: Color, title: String, desc: String) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: icon)
+                .font(.system(size: 14, weight: .bold))
+                .foregroundColor(color)
+                .frame(width: 28, height: 28)
+                .background(color.opacity(0.12))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundColor(FBTheme.textPrimary)
+                Text(desc)
+                    .font(.system(size: 11.5))
+                    .foregroundColor(FBTheme.textSecondary)
+            }
+        }
+        .padding(.vertical, 2)
     }
 
     private func summaryTile(title: String, value: String, color: Color) -> some View {
