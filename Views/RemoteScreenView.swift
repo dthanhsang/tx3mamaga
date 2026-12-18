@@ -27,21 +27,28 @@ struct RemoteScreenView: View {
             )
             .ignoresSafeArea()
 
-            if stream.isConnecting && !stream.isStreaming {
-                VStack(spacing: 12) {
+            if !stream.hasVideoFrame && stream.errorMessage == nil {
+                VStack(spacing: 10) {
                     ProgressView()
                         .tint(.white)
                         .scaleEffect(1.25)
                     Text(stream.statusMessage)
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundColor(.white)
+                    if !stream.diagnosticText.isEmpty {
+                        Text(stream.diagnosticText)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(.green)
+                            .multilineTextAlignment(.center)
+                    }
                     Text("Xoay ngang điện thoại để điều khiển toàn màn hình")
                         .font(.system(size: 12))
                         .foregroundColor(.white.opacity(0.75))
                 }
                 .padding(20)
-                .background(Color.black.opacity(0.7))
+                .background(Color.black.opacity(0.75))
                 .clipShape(RoundedRectangle(cornerRadius: 14))
+                .padding(.horizontal, 20)
             }
 
             if let error = stream.errorMessage {

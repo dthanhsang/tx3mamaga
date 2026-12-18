@@ -181,9 +181,10 @@ final class DirectADBClient {
         return String(data: output, encoding: .utf8) ?? String(decoding: output, as: UTF8.self)
     }
 
-    /// Mở luồng shell liên tục (dùng để stream video H.264 trực tiếp từ screenrecord mà không chặn lệnh khác)
+    /// Mở luồng nhị phân trực tiếp (mặc định dùng "exec:" giống adb exec-out để KHÔNG bị PTY chèn \r\n làm hỏng video H.264)
     func streamShell(
         _ command: String,
+        useExec: Bool = true,
         shouldStop: @escaping () -> Bool,
         onChunk: @escaping (Data) -> Void
     ) async throws {
@@ -195,7 +196,8 @@ final class DirectADBClient {
         nextLocalId &+= 1
         if nextLocalId == 0 { nextLocalId = 1 }
 
-        let destination = "shell:\(command)\0"
+        let prefix = useExec ? "exec:" : "shell:"
+        let destination = "\(prefix)\(command)\0"
         try await sendPacket(
             command: Self.cmdOPEN,
             arg0: localId,

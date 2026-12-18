@@ -31,9 +31,15 @@ private final class H264AnnexBParser {
     private var pps: Data?
     private var formatDescription: CMVideoFormatDescription?
     private var frameCountWindow = 0
+    private var totalBytes = 0
+    private var gotSPS = false
+    private var gotPPS = false
     private var lastFPSDate = Date()
+    private var lastStatsDate = Date()
+    private var sampleTextPreview: String = ""
 
     var onSampleBuffer: ((CMSampleBuffer, Int?) -> Void)?
+    var onStats: ((Int, Bool, Bool, String) -> Void)?
 
     func reset() {
         queue.async { [weak self] in
@@ -43,15 +49,35 @@ private final class H264AnnexBParser {
             self.pps = nil
             self.formatDescription = nil
             self.frameCountWindow = 0
+            self.totalBytes = 0
+            self.gotSPS = false
+            self.gotPPS = false
+            self.sampleTextPreview = ""
             self.lastFPSDate = Date()
+            self.lastStatsDate = Date()
         }
     }
 
     func append(_ chunk: Data) {
         queue.async { [weak self] in
             guard let self else { return }
+            self.totalBytes += chunk.count
+            if self.sampleTextPreview.isEmpty && !self.gotSPS && chunk.count > 0 {
+                // Nếu Box trả về chuỗi lỗi văn bản (không có start code H.264) thì lưu lại để hiển thị chẩn đoán
+                let head = chunk.prefix(120)
+                if let text = String(data: head, encoding: .utf8),
+                   text.contains("not found") || text.contains("ERROR") || text.contains("unable") || text.contains("permission") || text.contains("Usage:") {
+                    self.sampleTextPreview = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            }
             self.annexBBuffer.append(chunk)
             self.drainBuffer()
+
+            let now = Date()
+            if now.timeIntervalSince(self.lastStatsDate) >= 0.4 {
+                self.lastStatsDate = now
+                self.onStats?(self.totalBytes, self.gotSPS, self.gotPPS, self.sampleTextPreview)
+            }
         }
     }
 
@@ -68,7 +94,7 @@ private final class H264AnnexBParser {
                     startOffsets.append((i, 3))
                     i += 3
                     continue
-                } else if i + 3 < count && bytes[i + 2] == 0 && bytes[i + 3] == 1 {
+                } else if bytes[i + 2] == 0 && bytes[i + 3] == 1 {
                     startOffsets.append((i, 4))
                     i += 4
                     continue
@@ -77,7 +103,13 @@ private final class H264AnnexBParser {
             i += 1
         }
 
-        guard startOffsets.count >= 2 else { return }
+        guard startOffsets.count >= 2 else {
+            // Giới hạn bộ đệm tránh phình RAM nếu luồng rác
+            if count > 2_000_000 {
+                annexBBuffer.removeAll(keepingCapacity: false)
+            }
+            return
+        }
 
         for idx in 0..<(startOffsets.count - 1) {
             let nalStart = startOffsets[idx].offset + startOffsets[idx].startCodeLen
@@ -98,9 +130,11 @@ private final class H264AnnexBParser {
         switch nalType {
         case 7: // SPS
             sps = nal
+            gotSPS = true
             rebuildFormatDescriptionIfReady()
         case 8: // PPS
             pps = nal
+            gotPPS = true
             rebuildFormatDescriptionIfReady()
         case 1, 5: // P-frame / IDR keyframe
             enqueueVideoFrame(nal)
@@ -209,15 +243,17 @@ private final class H264AnnexBParser {
     }
 }
 
-/// Phát trực tiếp màn hình Android Box qua luồng H.264 thời gian thực (giải mã phần cứng Apple AVSampleBufferDisplayLayer)
-/// kết hợp kênh điều khiển cảm ứng/phím tách riêng để thao tác mượt không cần gửi từng ảnh chụp.
+/// Phát trực tiếp màn hình Android Box qua luồng nhị phân H.264 ("exec:screenrecord" — tương đương adb exec-out,
+/// không bị PTY chèn \r\n làm hỏng video) kết hợp kênh điều khiển cảm ứng/phím tách riêng.
 @MainActor
 final class ScreenStreamService: ObservableObject {
     @Published private(set) var isStreaming = false
     @Published private(set) var isConnecting = false
+    @Published private(set) var hasVideoFrame = false
     @Published private(set) var statusMessage = "Chưa kết nối"
+    @Published private(set) var diagnosticText = ""
     @Published private(set) var fps: Int = 0
-    @Published private(set) var videoSize: CGSize = CGSize(width: 1280, height: 720)
+    @Published private(set) var receivedKB: Int = 0
     @Published private(set) var deviceSize: CGSize = CGSize(width: 1920, height: 1080)
     @Published private(set) var errorMessage: String?
 
@@ -232,6 +268,35 @@ final class ScreenStreamService: ObservableObject {
     private var isFlushingControl = false
     private let stopFlag = AtomicStopFlag()
 
+    private struct StreamProfile {
+        let label: String
+        let command: String
+        let useExec: Bool
+    }
+
+    private static let profiles: [StreamProfile] = [
+        StreamProfile(
+            label: "exec 720p",
+            command: "screenrecord --output-format=h264 --size 1280x720 --bit-rate 2000000 --time-limit 180 -",
+            useExec: true
+        ),
+        StreamProfile(
+            label: "exec 480p",
+            command: "screenrecord --output-format=h264 --size 854x480 --bit-rate 1200000 --time-limit 180 -",
+            useExec: true
+        ),
+        StreamProfile(
+            label: "exec gốc",
+            command: "screenrecord --output-format=h264 --time-limit 180 -",
+            useExec: true
+        ),
+        StreamProfile(
+            label: "shell raw",
+            command: "stty raw -echo; screenrecord --output-format=h264 --time-limit 180 -",
+            useExec: false
+        )
+    ]
+
     init() {
         displayLayer.videoGravity = .resizeAspect
         displayLayer.backgroundColor = UIColor.black.cgColor
@@ -243,8 +308,26 @@ final class ScreenStreamService: ObservableObject {
                     self.displayLayer.flush()
                 }
                 self.displayLayer.enqueue(sbuf)
+                if !self.hasVideoFrame {
+                    self.hasVideoFrame = true
+                    self.isConnecting = false
+                    self.isStreaming = true
+                    self.statusMessage = "Đang phát trực tiếp"
+                }
                 if let measuredFPS {
                     self.fps = measuredFPS
+                }
+            }
+        }
+
+        parser.onStats = { [weak self] bytes, gotSPS, gotPPS, textPreview in
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.receivedKB = bytes / 1024
+                if !textPreview.isEmpty {
+                    self.diagnosticText = textPreview
+                } else if !self.hasVideoFrame {
+                    self.diagnosticText = "Đã nhận \(self.receivedKB) KB · SPS:\(gotSPS ? "OK" : "…") PPS:\(gotPPS ? "OK" : "…")"
                 }
             }
         }
@@ -255,8 +338,11 @@ final class ScreenStreamService: ObservableObject {
         stopFlag.set(false)
         isConnecting = true
         isStreaming = false
+        hasVideoFrame = false
         errorMessage = nil
-        statusMessage = "Đang kết nối luồng hình ảnh tới \(box.host)…"
+        receivedKB = 0
+        diagnosticText = "Đang mở luồng H.264 nhị phân (exec:)…"
+        statusMessage = "Đang kết nối \(box.host)…"
         parser.reset()
 
         streamTask = Task { [weak self] in
@@ -284,21 +370,16 @@ final class ScreenStreamService: ObservableObject {
                     self.deviceSize = parsed
                 }
 
-                // 2. Kênh video H.264 thời gian thực (tự động nối lại sau mỗi chu kỳ 180s của Android screenrecord)
-                let profiles: [(Int, Int, Int)] = [
-                    (1280, 720, 2_500_000),
-                    (854, 480, 1_500_000)
-                ]
+                // 2. Kênh video H.264 nhị phân thời gian thực
                 var profileIndex = 0
-                var sessionCount = 0
-
                 let h264Parser = self.parser
                 let stopFlag = self.stopFlag
 
-                while !self.stopFlag.isStopped {
-                    let (w, h, bitrate) = profiles[min(profileIndex, profiles.count - 1)]
-                    self.videoSize = CGSize(width: w, height: h)
-                    sessionCount += 1
+                while !stopFlag.isStopped {
+                    let profile = Self.profiles[min(profileIndex, Self.profiles.count - 1)]
+                    self.diagnosticText = "Thử chế độ: \(profile.label)"
+                    self.statusMessage = "Đang mở màn hình (\(profile.label))…"
+                    h264Parser.reset()
 
                     let vid = DirectADBClient(
                         host: box.host,
@@ -308,19 +389,17 @@ final class ScreenStreamService: ObservableObject {
                     )
                     do {
                         try await vid.connect(timeout: 15)
-                        if self.stopFlag.isStopped {
+                        if stopFlag.isStopped {
                             vid.close()
                             break
                         }
                         self.videoClient = vid
-                        self.isConnecting = false
                         self.isStreaming = true
-                        self.statusMessage = sessionCount == 1 ? "Đang phát trực tiếp" : "Đã nối lại luồng"
 
-                        let cmd = "screenrecord --output-format=h264 --size \(w)x\(h) --bit-rate \(bitrate) --time-limit 180 -"
                         let startTime = Date()
                         try await vid.streamShell(
-                            cmd,
+                            profile.command,
+                            useExec: profile.useExec,
                             shouldStop: { stopFlag.isStopped },
                             onChunk: { chunk in
                                 h264Parser.append(chunk)
@@ -329,20 +408,25 @@ final class ScreenStreamService: ObservableObject {
                         vid.close()
                         self.videoClient = nil
 
-                        if self.stopFlag.isStopped { break }
-                        // Nếu dừng quá nhanh (< 3 giây), thử hạ độ phân giải xuống 480p cho các Box đời cũ
-                        if Date().timeIntervalSince(startTime) < 3, profileIndex + 1 < profiles.count {
-                            profileIndex += 1
-                            self.statusMessage = "Đang thử chế độ 480p tương thích…"
+                        if stopFlag.isStopped { break }
+                        let ranSeconds = Date().timeIntervalSince(startTime)
+                        if !self.hasVideoFrame || ranSeconds < 3 {
+                            if profileIndex + 1 < Self.profiles.count {
+                                profileIndex += 1
+                                continue
+                            } else {
+                                let detail = self.diagnosticText.isEmpty ? "Android Box không hỗ trợ screenrecord --output-format=h264 hoặc chặn quay màn hình." : self.diagnosticText
+                                throw NSError(domain: "ADBBOX", code: -1, userInfo: [NSLocalizedDescriptionKey: detail])
+                            }
                         } else {
-                            // Tạm nghỉ rất ngắn trước khi tự nối lại sau 180s
+                            // Nối lại mượt sau mỗi chu kỳ 180s của screenrecord
                             try? await Task.sleep(nanoseconds: 150_000_000)
                         }
                     } catch {
                         vid.close()
                         self.videoClient = nil
-                        if self.stopFlag.isStopped { break }
-                        if profileIndex + 1 < profiles.count {
+                        if stopFlag.isStopped { break }
+                        if !self.hasVideoFrame && profileIndex + 1 < Self.profiles.count {
                             profileIndex += 1
                         } else {
                             throw error
@@ -353,9 +437,8 @@ final class ScreenStreamService: ObservableObject {
                 if !self.stopFlag.isStopped {
                     self.isConnecting = false
                     self.isStreaming = false
-                    let msg = error.localizedDescription
-                    self.errorMessage = msg
-                    self.statusMessage = "Mất kết nối luồng"
+                    self.errorMessage = error.localizedDescription
+                    self.statusMessage = "Không nhận được hình ảnh"
                 }
             }
         }
@@ -373,7 +456,9 @@ final class ScreenStreamService: ObservableObject {
         isFlushingControl = false
         isStreaming = false
         isConnecting = false
+        hasVideoFrame = false
         fps = 0
+        receivedKB = 0
         parser.reset()
         displayLayer.flushAndRemoveImage()
         statusMessage = "Đã thoát điều khiển"

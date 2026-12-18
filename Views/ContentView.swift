@@ -30,6 +30,13 @@ private enum CommandSubTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+private enum InstallSubTab: String, CaseIterable, Identifiable {
+    case form = "Nhập mới"
+    case list = "Danh sách"
+
+    var id: String { rawValue }
+}
+
 private enum LogFilter: String, CaseIterable, Identifiable {
     case all = "Tất cả"
     case commands = "Lệnh"
@@ -92,8 +99,11 @@ private struct ActivityView: UIViewControllerRepresentable {
 
 private struct BoxMapPin: Identifiable {
     let id: UUID
-    let box: AndroidBox
     let coordinate: CLLocationCoordinate2D
+    let title: String
+    let color: Color
+    let adbBox: AndroidBox?
+    let installation: BoxInstallation?
 }
 
 struct ContentView: View {
@@ -126,7 +136,11 @@ struct ContentView: View {
     @State private var isScanningMAC = false
     @State private var showCameraPicker = false
     @State private var showPhotoPicker = false
+    @State private var installSubTab: InstallSubTab = .form
     @State private var installSearch = ""
+    @State private var showADBMapPins = true
+    @State private var showInstallMapPins = true
+    @State private var selectedPinInstall: BoxInstallation?
     @State private var showAddMacro = false
     @State private var newMacroTitle = ""
     @State private var newMacroCommand = ""
@@ -204,10 +218,34 @@ struct ContentView: View {
     }
 
     private var mapPins: [BoxMapPin] {
-        store.boxes.compactMap { box in
-            guard let lat = box.latitude, let lon = box.longitude else { return nil }
-            return BoxMapPin(id: box.id, box: box, coordinate: CLLocationCoordinate2D(latitude: lat, longitude: lon))
+        var pins: [BoxMapPin] = []
+        if showADBMapPins {
+            pins.append(contentsOf: store.boxes.compactMap { box in
+                guard let lat = box.latitude, let lon = box.longitude else { return nil }
+                return BoxMapPin(
+                    id: box.id,
+                    coordinate: CLLocationCoordinate2D(latitude: lat, longitude: lon),
+                    title: box.displayTitle,
+                    color: box.isCompleted ? FBTheme.green : FBTheme.blue,
+                    adbBox: box,
+                    installation: nil
+                )
+            })
         }
+        if showInstallMapPins {
+            pins.append(contentsOf: store.installations.compactMap { inst in
+                guard let lat = inst.latitude, let lon = inst.longitude else { return nil }
+                return BoxMapPin(
+                    id: inst.id,
+                    coordinate: CLLocationCoordinate2D(latitude: lat, longitude: lon),
+                    title: inst.room?.isEmpty == false ? "\(inst.room!) · \(inst.macAddress.suffix(5))" : String(inst.macAddress.suffix(8)),
+                    color: FBTheme.amber,
+                    adbBox: nil,
+                    installation: inst
+                )
+            })
+        }
+        return pins
     }
 
     var body: some View {
@@ -234,12 +272,16 @@ struct ContentView: View {
                     }
                     .padding(.horizontal, 14)
                     .padding(.top, 12)
-                    .padding(.bottom, 96)
+                    .padding(.bottom, 76)
                 }
+                .scrollDismissesKeyboard(.interactively)
+                .contentShape(Rectangle())
+                .onTapGesture { hideKeyboard() }
             }
 
             bottomDock
         }
+        .ignoresSafeArea(.container, edges: .bottom)
         .preferredColorScheme(.light)
         .onAppear {
             if manualHost.isEmpty {
@@ -342,6 +384,10 @@ struct ContentView: View {
     }
 
     // MARK: - Helpers
+
+    private func hideKeyboard() {
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+    }
 
     private func showNotice(_ title: String, _ message: String) {
         alertTitle = title
@@ -551,13 +597,13 @@ struct ContentView: View {
                 }
             }
         }
-        .padding(5)
+        .padding(.horizontal, 8)
+        .padding(.top, 6)
+        .padding(.bottom, 14)
         .background(FBTheme.card)
-        .clipShape(Capsule())
-        .overlay(Capsule().stroke(FBTheme.border, lineWidth: 1))
-        .shadow(color: Color.black.opacity(0.08), radius: 10, x: 0, y: 4)
-        .padding(.horizontal, 14)
-        .padding(.bottom, 12)
+        .overlay(alignment: .top) {
+            Rectangle().fill(FBTheme.border).frame(height: 1)
+        }
     }
 
     // MARK: - Tab 1: Kết nối
@@ -1414,7 +1460,7 @@ struct ContentView: View {
     private var mapSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Label("Bản đồ Box (\(mapPins.count) điểm)", systemImage: "map.fill")
+                Label("Bản đồ (\(mapPins.count) điểm)", systemImage: "map.fill")
                     .font(.system(size: 15, weight: .bold))
                     .foregroundColor(FBTheme.textPrimary)
                 Spacer()
@@ -1425,8 +1471,46 @@ struct ContentView: View {
                 }
             }
 
+            // Tích chọn hiển thị: Bản đồ ADB, Bản đồ Lắp đặt, hoặc cả 2
+            HStack(spacing: 8) {
+                Button {
+                    showADBMapPins.toggle()
+                    if !showADBMapPins { selectedPinBox = nil }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: showADBMapPins ? "checkmark.square.fill" : "square")
+                            .font(.system(size: 14, weight: .bold))
+                        Text("ADB (\(store.locatedCount))")
+                            .font(.system(size: 12, weight: .bold))
+                    }
+                    .foregroundColor(showADBMapPins ? FBTheme.blue : FBTheme.textSecondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(showADBMapPins ? FBTheme.blueSoft : FBTheme.inputBg)
+                    .clipShape(Capsule())
+                }
+
+                Button {
+                    showInstallMapPins.toggle()
+                    if !showInstallMapPins { selectedPinInstall = nil }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: showInstallMapPins ? "checkmark.square.fill" : "square")
+                            .font(.system(size: 14, weight: .bold))
+                        Text("Lắp đặt (\(store.installations.filter(\.hasLocation).count))")
+                            .font(.system(size: 12, weight: .bold))
+                    }
+                    .foregroundColor(showInstallMapPins ? FBTheme.amber : FBTheme.textSecondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(showInstallMapPins ? Color.orange.opacity(0.14) : FBTheme.inputBg)
+                    .clipShape(Capsule())
+                }
+                Spacer()
+            }
+
             if mapPins.isEmpty {
-                Text("Chưa có Box nào được gắn tọa độ GPS. Khi bạn ấn Kết nối, app sẽ tự động lưu vị trí ngầm cho từng Box.")
+                Text("Không có điểm nào được chọn hoặc chưa có tọa độ GPS. Khi kết nối ADB hoặc lưu Lắp đặt có GPS, điểm sẽ hiện ở đây.")
                     .font(.system(size: 12))
                     .foregroundColor(FBTheme.textSecondary)
                     .padding(.vertical, 18)
@@ -1434,14 +1518,16 @@ struct ContentView: View {
                 Map(coordinateRegion: $mapRegion, annotationItems: mapPins) { pin in
                     MapAnnotation(coordinate: pin.coordinate) {
                         Button {
-                            selectedPinBox = pin.box
+                            selectedPinBox = pin.adbBox
+                            selectedPinInstall = pin.installation
                         } label: {
                             VStack(spacing: 2) {
-                                Image(systemName: "mappin.circle.fill")
-                                    .font(.system(size: 26))
-                                    .foregroundColor(pin.box.isCompleted ? FBTheme.green : FBTheme.blue)
-                                    .background(Circle().fill(Color.white).frame(width: 18, height: 18))
-                                Text(pin.box.displayTitle)
+                                Image(systemName: pin.installation != nil ? "wrench.and.screwdriver.fill" : "mappin.circle.fill")
+                                    .font(.system(size: pin.installation != nil ? 15 : 26))
+                                    .foregroundColor(pin.color)
+                                    .padding(pin.installation != nil ? 6 : 0)
+                                    .background(Circle().fill(Color.white))
+                                Text(pin.title)
                                     .font(.system(size: 9, weight: .bold))
                                     .foregroundColor(FBTheme.textPrimary)
                                     .padding(.horizontal, 4)
@@ -1458,6 +1544,50 @@ struct ContentView: View {
             }
         }
         .fbCardStyle()
+
+        if let inst = selectedPinInstall {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text(inst.macAddress)
+                        .font(.system(size: 15, weight: .bold, design: .monospaced))
+                        .foregroundColor(FBTheme.textPrimary)
+                    Spacer()
+                    Text(inst.service.rawValue)
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(FBTheme.amber)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.orange.opacity(0.14))
+                        .clipShape(Capsule())
+                }
+                Text(inst.address)
+                    .font(.system(size: 12))
+                    .foregroundColor(FBTheme.blue)
+                if let room = inst.room, !room.isEmpty {
+                    Text("Phòng: \(room)")
+                        .font(.system(size: 12))
+                        .foregroundColor(FBTheme.textPrimary)
+                }
+                if let email = inst.email, !email.isEmpty {
+                    Text("Email: \(email)")
+                        .font(.system(size: 12))
+                        .foregroundColor(FBTheme.textSecondary)
+                }
+                if let url = inst.mapsURL {
+                    Button { UIApplication.shared.open(url) } label: {
+                        Label("Chỉ đường Google Maps", systemImage: "arrow.triangle.turn.up.right.diamond.fill")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundColor(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 9)
+                            .background(FBTheme.amber)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                    }
+                    .padding(.top, 4)
+                }
+            }
+            .fbCardStyle()
+        }
 
         if let box = selectedPinBox {
             VStack(alignment: .leading, spacing: 6) {
@@ -1702,6 +1832,40 @@ struct ContentView: View {
 
     @ViewBuilder
     private var installTabContent: some View {
+        HStack(spacing: 6) {
+            ForEach(InstallSubTab.allCases) { sub in
+                let active = installSubTab == sub
+                let label = sub == .list ? "Danh sách (\(store.installations.count))" : sub.rawValue
+                Button {
+                    hideKeyboard()
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        installSubTab = sub
+                    }
+                } label: {
+                    Text(label)
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundColor(active ? .white : FBTheme.textSecondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .background(active ? FBTheme.blue : FBTheme.card)
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10)
+                                .stroke(active ? FBTheme.blue : FBTheme.border, lineWidth: 1)
+                        )
+                }
+            }
+        }
+
+        if installSubTab == .form {
+            installFormSection
+        } else {
+            installListAndExportSection
+        }
+    }
+
+    @ViewBuilder
+    private var installFormSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             Label("Ghi nhận lắp đặt Box", systemImage: "wrench.and.screwdriver.fill")
                 .font(.system(size: 15, weight: .bold))
@@ -1844,6 +2008,10 @@ struct ContentView: View {
         }
         .fbCardStyle()
 
+    }
+
+    @ViewBuilder
+    private var installListAndExportSection: some View {
         // Xuất báo cáo Excel lắp đặt RIÊNG BIỆT với báo cáo ADB
         VStack(alignment: .leading, spacing: 10) {
             Label("Xuất báo cáo Lắp đặt (.csv UTF-8)", systemImage: "doc.richtext.fill")
@@ -1886,7 +2054,20 @@ struct ContentView: View {
         .fbCardStyle()
 
         // Danh sách lắp đặt đã lưu
-        if !store.installations.isEmpty {
+        if store.installations.isEmpty {
+            VStack(spacing: 8) {
+                Image(systemName: "tray")
+                    .font(.system(size: 26))
+                    .foregroundColor(FBTheme.textSecondary)
+                Text("Chưa có bản ghi lắp đặt nào. Chuyển sang mục Nhập mới để thêm.")
+                    .font(.system(size: 12))
+                    .foregroundColor(FBTheme.textSecondary)
+                    .multilineTextAlignment(.center)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 22)
+            .fbCardStyle()
+        } else {
             VStack(alignment: .leading, spacing: 10) {
                 Text("Danh sách đã lắp đặt (\(store.installations.count))")
                     .font(.system(size: 14, weight: .bold))
