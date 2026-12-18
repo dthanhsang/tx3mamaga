@@ -16,13 +16,29 @@ struct CommandEntry: Identifiable {
     let output: String
     let date = Date()
     let succeeded: Bool
+    let exitCode: Int?
     let durationMs: Int
+
+    var statusLabel: String {
+        if let code = exitCode {
+            return succeeded ? "Thành công (exit \(code))" : "Thất bại (exit \(code))"
+        }
+        return succeeded ? "Đã gửi (không rõ exit)" : "Thất bại"
+    }
+}
+
+enum YouTubeMuteStatus: Equatable {
+    case unknown
+    case checking
+    case muted(detail: String)
+    case active(detail: String)
+    case failed(detail: String)
 }
 
 enum ADBLogLevel: String, CaseIterable {
     case info = "INFO"
     case command = "CMD"
-    case output = "OK"
+    case output = "BOX"
     case warning = "WARN"
     case error = "ERR"
 }

@@ -1,17 +1,57 @@
 import SwiftUI
 import UIKit
 
+private enum DockTab: String, CaseIterable, Identifiable {
+    case connect = "Kết nối"
+    case terminal = "Lệnh"
+    case logs = "LogADB"
+
+    var id: String { rawValue }
+    var icon: String {
+        switch self {
+        case .connect: return "dot.radiowaves.left.and.right"
+        case .terminal: return "terminal.fill"
+        case .logs: return "doc.text.magnifyingglass"
+        }
+    }
+}
+
 private enum LogFilter: String, CaseIterable, Identifiable {
     case all = "Tất cả"
     case commands = "Lệnh"
+    case responses = "Phản hồi"
     case errors = "Lỗi"
     var id: String { rawValue }
+}
+
+private struct GlassCard<Content: View>: View {
+    let content: Content
+    init(@ViewBuilder content: () -> Content) { self.content = content() }
+
+    var body: some View {
+        content
+            .padding(16)
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .stroke(
+                        LinearGradient(
+                            colors: [.white.opacity(0.45), .white.opacity(0.12), .cyan.opacity(0.22)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 1
+                    )
+            )
+            .shadow(color: .black.opacity(0.22), radius: 16, x: 0, y: 10)
+    }
 }
 
 struct ContentView: View {
     @StateObject private var store = BoxStore()
     @StateObject private var scanner = NetworkScanner()
     @StateObject private var adb = ADBService()
+    @State private var activeTab: DockTab = .connect
     @State private var command = ""
     @State private var scanPort = "5555"
     @State private var manualHost = ""
@@ -24,6 +64,7 @@ struct ContentView: View {
     @State private var showRename = false
     @State private var logFilter: LogFilter = .all
     @State private var copiedToast: String?
+    @Namespace private var dockNS
 
     private let quickCommands = [
         "getprop ro.product.model",
@@ -35,448 +76,687 @@ struct ContentView: View {
     private var isConnected: Bool { adb.connectedBox != nil }
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(spacing: 18) {
-                    header
-                    scanCard
-                    manualIPCard
-                    savedBoxes
-                    shortcutsCard
-                    terminalCard
-                    adbLogCard
-                    footer
-                }
-                .padding(16)
-            }
-            .background(Color(uiColor: .systemGroupedBackground))
-            .navigationTitle("ADB BOX")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button {
-                        prefillManualIPIfNeeded()
-                        showAdd = true
-                    } label: { Image(systemName: "plus.circle.fill") }
-                }
-            }
-            .sheet(isPresented: $showAdd) { addBoxSheet }
-            .alert("Đổi biệt danh Box", isPresented: $showRename) {
-                TextField("Tên thiết bị", text: $nicknameDraft)
-                Button("Hủy", role: .cancel) { editingBox = nil }
-                Button("Lưu") {
-                    if let box = editingBox { store.rename(box, to: nicknameDraft) }
-                    editingBox = nil
-                }
-            } message: { Text("Biệt danh chỉ lưu trên iPhone.") }
-            .onAppear {
-                prefillManualIPIfNeeded()
-                if adb.logs.isEmpty {
-                    let netNote = scanner.detectedLocalIP.map { "IP iPhone: \($0) (dải \(scanner.subnetPrefix).x)" } ?? "Không đọc được IP Wi-Fi, dùng mặc định \(scanner.subnetPrefix).x"
-                    adb.log(.info, "Ứng dụng sẵn sàng. \(netNote).")
+        ZStack {
+            ambientBackground
+
+            VStack(spacing: 0) {
+                topBar
+                ScrollView(showsIndicators: false) {
+                    VStack(spacing: 16) {
+                        switch activeTab {
+                        case .connect:
+                            statusBanner
+                            if isConnected { youtubeStatusCard }
+                            scanCard
+                            manualIPCard
+                            savedBoxesCard
+                        case .terminal:
+                            youtubeStatusCard
+                            terminalCard
+                            commandHistoryCard
+                        case .logs:
+                            liveOutputCard
+                            adbLogCard
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 10)
+                    .padding(.bottom, 108)
                 }
             }
-            .onChange(of: scanner.subnetPrefix) { _ in
-                prefillManualIPIfNeeded()
-            }
-            .overlay(alignment: .bottom) {
+
+            VStack {
+                Spacer()
                 if let copiedToast {
                     Text(copiedToast)
                         .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
                         .background(.ultraThinMaterial, in: Capsule())
-                        .padding(.bottom, 14)
-                        .transition(.opacity)
+                        .overlay(Capsule().stroke(.white.opacity(0.35), lineWidth: 1))
+                        .padding(.bottom, 8)
+                        .transition(.opacity.combined(with: .scale))
+                }
+                floatingDock
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 12)
+            }
+        }
+        .preferredColorScheme(.dark)
+        .tint(.cyan)
+        .sheet(isPresented: $showAdd) { addBoxSheet }
+        .alert("Đổi biệt danh Box", isPresented: $showRename) {
+            TextField("Tên thiết bị", text: $nicknameDraft)
+            Button("Hủy", role: .cancel) { editingBox = nil }
+            Button("Lưu") {
+                if let box = editingBox { store.rename(box, to: nicknameDraft) }
+                editingBox = nil
+            }
+        } message: { Text("Biệt danh chỉ lưu trên iPhone.") }
+        .onAppear {
+            prefillManualIPIfNeeded()
+            if adb.logs.isEmpty {
+                let netNote = scanner.detectedLocalIP.map { "IP iPhone: \($0) (dải \(scanner.subnetPrefix).x)" } ?? "Dùng dải mặc định \(scanner.subnetPrefix).x"
+                adb.log(.info, "Ứng dụng sẵn sàng. \(netNote).")
+            }
+        }
+        .onChange(of: scanner.subnetPrefix) { _ in prefillManualIPIfNeeded() }
+    }
+
+    private var ambientBackground: some View {
+        ZStack {
+            LinearGradient(
+                colors: [Color(red: 0.04, green: 0.08, blue: 0.16), Color(red: 0.03, green: 0.14, blue: 0.24), Color(red: 0.05, green: 0.07, blue: 0.14)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            Circle()
+                .fill(Color.cyan.opacity(0.30))
+                .frame(width: 280, height: 280)
+                .blur(radius: 90)
+                .offset(x: 130, y: -280)
+            Circle()
+                .fill(Color.blue.opacity(0.32))
+                .frame(width: 300, height: 300)
+                .blur(radius: 100)
+                .offset(x: -140, y: 120)
+            Circle()
+                .fill(Color.indigo.opacity(0.26))
+                .frame(width: 240, height: 240)
+                .blur(radius: 85)
+                .offset(x: 120, y: 340)
+        }
+        .ignoresSafeArea()
+    }
+
+    private var topBar: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("ADB BOX")
+                    .font(.title2.bold())
+                    .foregroundStyle(.white)
+                Text(isConnected ? (adb.connectedBox?.address ?? "Đã kết nối") : "Chưa kết nối Android Box")
+                    .font(.caption.monospaced())
+                    .foregroundStyle(isConnected ? .green : .white.opacity(0.7))
+            }
+            Spacer()
+            Button {
+                prefillManualIPIfNeeded()
+                showAdd = true
+            } label: {
+                Image(systemName: "plus")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 38, height: 38)
+                    .background(.ultraThinMaterial, in: Circle())
+                    .overlay(Circle().stroke(.white.opacity(0.35), lineWidth: 1))
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.top, 8)
+        .padding(.bottom, 6)
+    }
+
+    private var floatingDock: some View {
+        HStack(spacing: 6) {
+            ForEach(DockTab.allCases) { tab in
+                let isSelected = activeTab == tab
+                Button {
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.78)) {
+                        activeTab = tab
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: tab.icon)
+                            .font(.subheadline.weight(.semibold))
+                        if isSelected {
+                            Text(tab.rawValue)
+                                .font(.caption.weight(.bold))
+                                .lineLimit(1)
+                        }
+                    }
+                    .foregroundStyle(isSelected ? .white : .white.opacity(0.68))
+                    .padding(.horizontal, isSelected ? 18 : 16)
+                    .padding(.vertical, 12)
+                    .frame(maxWidth: isSelected ? .infinity : nil)
+                    .background {
+                        if isSelected {
+                            Capsule()
+                                .fill(
+                                    LinearGradient(
+                                        colors: [Color.cyan.opacity(0.55), Color.blue.opacity(0.55)],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    )
+                                )
+                                .overlay(Capsule().stroke(.white.opacity(0.45), lineWidth: 1))
+                                .matchedGeometryEffect(id: "dockPill", in: dockNS)
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(6)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(
+            Capsule().stroke(
+                LinearGradient(
+                    colors: [.white.opacity(0.45), .white.opacity(0.14), .cyan.opacity(0.25)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                ),
+                lineWidth: 1
+            )
+        )
+        .shadow(color: .black.opacity(0.35), radius: 20, x: 0, y: 10)
+    }
+
+    private var statusBanner: some View {
+        GlassCard {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 10) {
+                    Circle()
+                        .fill(isConnected ? Color.green : Color.orange)
+                        .frame(width: 10, height: 10)
+                        .shadow(color: isConnected ? .green : .orange, radius: 6)
+                    Text(adb.statusText)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                    Spacer()
+                    if isConnected {
+                        Button("Ngắt") { Task { await adb.disconnect() } }
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.red)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color.red.opacity(0.18), in: Capsule())
+                    }
+                }
+                if let error = adb.lastError {
+                    Label(error, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.red.opacity(0.95))
                 }
             }
         }
-        .tint(.blue)
     }
 
-    private var header: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("ANDROID BOX CONTROLLER").font(.caption.weight(.bold)).tracking(1.2).foregroundStyle(.secondary)
-                    Text("Quản lý ADB trong mạng LAN").font(.title2.bold())
+    private var youtubeStatusCard: some View {
+        GlassCard {
+            HStack(spacing: 10) {
+                Image(systemName: youtubeIcon)
+                    .font(.headline)
+                    .foregroundStyle(youtubeColor)
+                    .frame(width: 34, height: 34)
+                    .background(youtubeColor.opacity(0.18), in: Circle())
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(youtubeTitle)
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.white)
+                    Text(youtubeSubtitle)
+                        .font(.caption2)
+                        .foregroundStyle(.white.opacity(0.75))
+                        .lineLimit(2)
                 }
-                Spacer()
-                Image(systemName: "dot.radiowaves.left.and.right").font(.system(size: 30, weight: .semibold)).foregroundStyle(.blue)
-            }
-            HStack(spacing: 8) {
-                Circle().fill(isConnected ? .green : .orange).frame(width: 8, height: 8)
-                Text(adb.statusText).font(.subheadline.weight(.medium))
-                Spacer()
+                Spacer(minLength: 4)
+
+                // Phím tắt gọn nhẹ (bé lại theo yêu cầu)
+                Button {
+                    triggerMuteYouTubeReading()
+                } label: {
+                    if adb.isExecuting || adb.isConnecting {
+                        ProgressView().scaleEffect(0.75).tint(.white)
+                    } else {
+                        Text("Tắt YT đọc")
+                            .font(.caption2.weight(.bold))
+                    }
+                }
+                .padding(.horizontal, 11)
+                .padding(.vertical, 7)
+                .background(youtubeColor.opacity(0.32), in: Capsule())
+                .overlay(Capsule().stroke(youtubeColor.opacity(0.65), lineWidth: 1))
+                .foregroundStyle(.white)
+                .disabled(adb.isExecuting || adb.isConnecting)
+
                 if isConnected {
-                    Button("Ngắt kết nối") { Task { await adb.disconnect() } }
-                        .font(.caption.weight(.semibold)).foregroundStyle(.red)
+                    Button {
+                        Task { await adb.checkYouTubeReadingStatus() }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.white.opacity(0.85))
+                            .frame(width: 28, height: 28)
+                            .background(.white.opacity(0.12), in: Circle())
+                    }
+                    .disabled(adb.isExecuting || adb.isConnecting)
                 }
             }
-            .padding(12).background(.thinMaterial, in: RoundedRectangle(cornerRadius: 12))
-            if let error = adb.lastError {
-                Label(error, systemImage: "exclamationmark.triangle.fill")
-                    .font(.footnote).foregroundStyle(.red).frame(maxWidth: .infinity, alignment: .leading)
-            }
+        }
+    }
+
+    private var youtubeIcon: String {
+        switch adb.youtubeMuteStatus {
+        case .muted: return "checkmark.shield.fill"
+        case .active: return "speaker.wave.2.fill"
+        case .checking: return "hourglass"
+        case .failed: return "exclamationmark.circle.fill"
+        case .unknown: return "speaker.slash.fill"
+        }
+    }
+
+    private var youtubeColor: Color {
+        switch adb.youtubeMuteStatus {
+        case .muted: return .green
+        case .active: return .orange
+        case .checking: return .cyan
+        case .failed: return .red
+        case .unknown: return .orange
+        }
+    }
+
+    private var youtubeTitle: String {
+        switch adb.youtubeMuteStatus {
+        case .muted: return "Đã tắt tiếng YouTube đọc"
+        case .active: return "Chưa tắt tiếng YouTube đọc"
+        case .checking: return "Đang kiểm tra trên Box…"
+        case .failed: return "Không kiểm tra được"
+        case .unknown: return "Phím tắt YouTube đọc"
+        }
+    }
+
+    private var youtubeSubtitle: String {
+        switch adb.youtubeMuteStatus {
+        case .muted(let detail): return detail
+        case .active(let detail): return "Gợi ý bấm 'Tắt YT đọc' (\(detail))"
+        case .checking: return "Đang đọc cài đặt trợ năng từ Android Box"
+        case .failed(let detail): return detail
+        case .unknown: return isConnected ? "Bỏ qua B1 · chạy B2 tắt trợ năng" : "Chưa kết nối · chạy B1 rồi B2"
         }
     }
 
     private var scanCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                sectionTitle(
-                    "Tìm Android Box",
-                    subtitle: scanner.detectedLocalIP.map { "IP iPhone hiện tại: \($0)" } ?? "Quét các địa chỉ trong subnet Wi-Fi hiện tại"
-                )
-                Spacer()
-                Button {
-                    scanner.refreshLocalNetwork()
-                    manualHost = scanner.defaultManualIPPrefix
-                    adb.log(.info, "Làm mới dải mạng theo modem: \(scanner.subnetPrefix).x")
-                } label: {
-                    Image(systemName: "arrow.clockwise")
+        GlassCard {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    cardHeader(
+                        "Quét mạng LAN",
+                        subtitle: scanner.detectedLocalIP.map { "IP iPhone: \($0)" } ?? "Dải mạng modem hiện tại"
+                    )
+                    Spacer()
+                    Button {
+                        scanner.refreshLocalNetwork()
+                        manualHost = scanner.defaultManualIPPrefix
+                        adb.log(.info, "Làm mới dải mạng theo modem: \(scanner.subnetPrefix).x")
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.caption.weight(.bold))
+                            .frame(width: 30, height: 30)
+                            .background(.white.opacity(0.14), in: Circle())
+                    }
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .accessibilityLabel("Nhận lại dải IP theo modem")
-            }
-            HStack(spacing: 8) {
-                Image(systemName: "network").foregroundStyle(.secondary)
-                TextField("192.168.1", text: $scanner.subnetPrefix)
-                    .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.numbersAndPunctuation)
-                Text(".1–254 :").font(.caption).foregroundStyle(.secondary)
-                TextField("5555", text: $scanPort)
-                    .keyboardType(.numberPad)
-                    .frame(width: 58)
-                    .multilineTextAlignment(.trailing)
-                    .font(.body.monospaced())
-            }
-            .padding(12).background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
-            HStack {
+                HStack(spacing: 8) {
+                    Image(systemName: "wifi.router").foregroundStyle(.cyan)
+                    TextField("192.168.1", text: $scanner.subnetPrefix)
+                        .font(.subheadline.monospaced())
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.numbersAndPunctuation)
+                    Text(".1–254 :").font(.caption).foregroundStyle(.white.opacity(0.6))
+                    TextField("5555", text: $scanPort)
+                        .font(.subheadline.monospaced())
+                        .keyboardType(.numberPad)
+                        .frame(width: 54)
+                        .multilineTextAlignment(.trailing)
+                }
+                .padding(11)
+                .background(.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+
                 if scanner.isScanning {
                     Button(role: .destructive) {
                         scanner.stop()
-                        adb.log(.warning, "Người dùng đã dừng quét mạng LAN.")
+                        adb.log(.warning, "Đã dừng quét LAN.")
                     } label: {
-                        Label("Dừng quét", systemImage: "stop.fill").frame(maxWidth: .infinity)
-                    }.buttonStyle(.bordered)
+                        Label("Dừng quét", systemImage: "stop.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                    }
+                    .background(Color.red.opacity(0.25), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 } else {
                     Button {
                         let port = UInt16(scanPort) ?? 5555
-                        adb.log(.info, "Bắt đầu quét LAN dải \(scanner.subnetPrefix).1–254 cổng \(port)")
+                        adb.log(.info, "Quét LAN \(scanner.subnetPrefix).1–254 cổng \(port)")
                         scanner.scan(port: port)
                     } label: {
-                        Label("Quét mạng LAN", systemImage: "dot.radiowaves.left.and.right").frame(maxWidth: .infinity)
-                    }.buttonStyle(.borderedProminent)
+                        Label("Quét tìm Android Box", systemImage: "dot.radiowaves.left.and.right")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                    }
+                    .background(LinearGradient(colors: [.cyan.opacity(0.65), .blue.opacity(0.65)], startPoint: .leading, endPoint: .trailing), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
-                Button {
-                    prefillManualIPIfNeeded()
-                    showAdd = true
-                } label: { Image(systemName: "plus") }
-                    .buttonStyle(.bordered).accessibilityLabel("Thêm IP thủ công")
-            }
-            if scanner.isScanning || scanner.progress > 0 {
-                ProgressView(value: scanner.progress)
-            }
-            Text(scanner.message).font(.footnote).foregroundStyle(.secondary)
-            if !scanner.results.isEmpty {
-                Divider()
-                ForEach(scanner.results) { result in
-                    HStack {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(result.host).font(.body.monospaced().weight(.semibold))
-                            Text("TCP \(result.port) đang mở · cần xác minh ADB").font(.caption).foregroundStyle(.secondary)
+
+                if scanner.isScanning || scanner.progress > 0 {
+                    ProgressView(value: scanner.progress).tint(.cyan)
+                }
+                Text(scanner.message)
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.75))
+
+                if !scanner.results.isEmpty {
+                    Divider().overlay(.white.opacity(0.15))
+                    ForEach(scanner.results) { result in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(result.host).font(.subheadline.monospaced().weight(.semibold)).foregroundStyle(.white)
+                                Text("TCP \(result.port) đang mở").font(.caption2).foregroundStyle(.white.opacity(0.65))
+                            }
+                            Spacer()
+                            Button("Kết nối") { addAndConnect(host: result.host, port: result.port) }
+                                .font(.caption.weight(.bold))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(.cyan.opacity(0.35), in: Capsule())
+                                .foregroundStyle(.white)
                         }
-                        Spacer()
-                        Button("Lưu & kết nối") { addAndConnect(host: result.host, port: result.port) }
-                            .buttonStyle(.borderedProminent).controlSize(.small)
                     }
                 }
             }
         }
-        .padding(16).background(.background, in: RoundedRectangle(cornerRadius: 18)).overlay(RoundedRectangle(cornerRadius: 18).stroke(.quaternary))
     }
 
     private var manualIPCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            sectionTitle(
-                "Nhập IP thủ công",
-                subtitle: scanner.didFinishScan && scanner.results.isEmpty
-                    ? "Không quét được Box trong LAN — nhập IP theo dải modem để kết nối"
-                    : "IP mặc định tự điền theo dải modem (\(scanner.defaultManualIPPrefix)x)"
-            )
-            HStack(spacing: 8) {
-                TextField("\(scanner.defaultManualIPPrefix)100", text: $manualHost)
-                    .font(.body.monospaced())
-                    .keyboardType(.numbersAndPunctuation)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .padding(10)
-                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
-                Text(":").font(.body.monospaced().weight(.bold)).foregroundStyle(.secondary)
-                TextField("5555", text: $manualPort)
-                    .font(.body.monospaced())
-                    .keyboardType(.numberPad)
-                    .frame(width: 68)
-                    .multilineTextAlignment(.center)
-                    .padding(10)
-                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
-            }
-            HStack(spacing: 8) {
-                TextField("Biệt danh (tùy chọn)", text: $manualNickname)
-                    .padding(10)
-                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
-                Button {
-                    connectManualIP()
-                } label: {
-                    Label("Kết nối", systemImage: "link")
+        GlassCard {
+            VStack(alignment: .leading, spacing: 11) {
+                cardHeader(
+                    "Nhập IP thủ công",
+                    subtitle: scanner.didFinishScan && scanner.results.isEmpty
+                        ? "Không quét thấy Box — nhập IP theo dải modem"
+                        : "Mặc định điền theo modem (\(scanner.defaultManualIPPrefix)x)"
+                )
+                HStack(spacing: 8) {
+                    TextField("\(scanner.defaultManualIPPrefix)100", text: $manualHost)
+                        .font(.subheadline.monospaced())
+                        .keyboardType(.numbersAndPunctuation)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .padding(11)
+                        .background(.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    Text(":").font(.body.monospaced().weight(.bold)).foregroundStyle(.white.opacity(0.6))
+                    TextField("5555", text: $manualPort)
+                        .font(.subheadline.monospaced())
+                        .keyboardType(.numberPad)
+                        .frame(width: 66)
+                        .multilineTextAlignment(.center)
+                        .padding(11)
+                        .background(.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(adb.isConnecting)
-            }
-            if let manualError {
-                Text(manualError).font(.caption).foregroundStyle(.red)
-            }
-        }
-        .padding(16).background(.background, in: RoundedRectangle(cornerRadius: 18)).overlay(RoundedRectangle(cornerRadius: 18).stroke(.quaternary))
-    }
-
-    private var savedBoxes: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            sectionTitle("Android Box đã lưu", subtitle: "Đặt biệt danh riêng cho từng thiết bị")
-            if store.boxes.isEmpty {
-                VStack(spacing: 8) {
-                    Image(systemName: "tv").font(.system(size: 30)).foregroundStyle(.secondary)
-                    Text("Chưa có Box nào").font(.subheadline.weight(.semibold))
-                    Text("Quét mạng LAN hoặc nhập IP theo dải modem ở mục trên.").font(.caption).foregroundStyle(.secondary)
-                }.frame(maxWidth: .infinity).padding(.vertical, 18)
-            } else {
-                ForEach(store.boxes) { box in
-                    HStack(spacing: 12) {
-                        RoundedRectangle(cornerRadius: 12).fill(Color.blue.opacity(0.12)).frame(width: 44, height: 44)
-                            .overlay(Image(systemName: "tv.fill").foregroundStyle(.blue))
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(box.nickname).font(.subheadline.weight(.semibold))
-                            Text(box.address).font(.caption.monospaced()).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Menu {
-                            Button { Task { await adb.connect(to: box) } } label: { Label("Kết nối", systemImage: "link") }
-                            Button { editingBox = box; nicknameDraft = box.nickname; showRename = true } label: { Label("Đổi biệt danh", systemImage: "pencil") }
-                            Button(role: .destructive) { store.remove(box) } label: { Label("Xóa", systemImage: "trash") }
-                        } label: { Image(systemName: "ellipsis.circle").font(.title3).padding(6) }
-                        if adb.connectedBox?.id == box.id {
-                            Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-                        }
-                    }
-                    .padding(10).background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
-                }
-            }
-        }
-        .padding(16).background(.background, in: RoundedRectangle(cornerRadius: 18)).overlay(RoundedRectangle(cornerRadius: 18).stroke(.quaternary))
-    }
-
-    private var shortcutsCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            sectionTitle(
-                "Phím tắt ADB",
-                subtitle: isConnected
-                    ? "Đã kết nối \(adb.connectedBox?.address ?? "") — sẽ bỏ qua B1 và chạy thẳng B2"
-                    : "Chưa kết nối — sẽ chạy B1 (adb connect IP) rồi tới B2"
-            )
-            Button {
-                triggerMuteYouTubeReading()
-            } label: {
-                HStack(spacing: 10) {
-                    if adb.isConnecting || adb.isExecuting {
-                        ProgressView()
-                            .tint(.white)
-                    } else {
-                        Image(systemName: "speaker.slash.fill")
-                    }
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Tắt tiếng Youtube đọc")
+                HStack(spacing: 8) {
+                    TextField("Biệt danh (tùy chọn)", text: $manualNickname)
+                        .font(.subheadline)
+                        .padding(11)
+                        .background(.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    Button { connectManualIP() } label: {
+                        Text("Kết nối")
                             .font(.subheadline.weight(.semibold))
-                        Text(isConnected ? "Bỏ qua B1 · chạy B2 tắt TopAppMonitorAccessibilityService" : "B1: adb connect IP · B2: tắt dịch vụ trợ năng")
-                            .font(.caption2)
-                            .opacity(0.88)
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 11)
                     }
-                    Spacer()
-                    Image(systemName: "play.fill")
-                        .font(.caption.weight(.bold))
+                    .background(Color.cyan.opacity(0.45), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .disabled(adb.isConnecting)
                 }
-                .padding(.vertical, 6)
-                .frame(maxWidth: .infinity)
+                if let manualError {
+                    Text(manualError).font(.caption).foregroundStyle(.red)
+                }
             }
-            .buttonStyle(.borderedProminent)
-            .tint(.orange)
-            .disabled(adb.isConnecting || adb.isExecuting)
         }
-        .padding(16).background(.background, in: RoundedRectangle(cornerRadius: 18)).overlay(RoundedRectangle(cornerRadius: 18).stroke(.quaternary))
+    }
+
+    private var savedBoxesCard: some View {
+        GlassCard {
+            VStack(alignment: .leading, spacing: 12) {
+                cardHeader("Box đã lưu", subtitle: "Chạm biểu tượng 3 chấm để kết nối / đổi tên / xóa")
+                if store.boxes.isEmpty {
+                    Text("Chưa có Box nào được lưu.")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.65))
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(.vertical, 10)
+                } else {
+                    ForEach(store.boxes) { box in
+                        HStack(spacing: 12) {
+                            Image(systemName: "tv.fill")
+                                .foregroundStyle(adb.connectedBox?.id == box.id ? .green : .cyan)
+                                .frame(width: 38, height: 38)
+                                .background(.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(box.nickname).font(.subheadline.weight(.semibold)).foregroundStyle(.white)
+                                Text(box.address).font(.caption.monospaced()).foregroundStyle(.white.opacity(0.65))
+                            }
+                            Spacer()
+                            Menu {
+                                Button { Task { await adb.connect(to: box) } } label: { Label("Kết nối", systemImage: "link") }
+                                Button { editingBox = box; nicknameDraft = box.nickname; showRename = true } label: { Label("Đổi biệt danh", systemImage: "pencil") }
+                                Button(role: .destructive) { store.remove(box) } label: { Label("Xóa", systemImage: "trash") }
+                            } label: {
+                                Image(systemName: "ellipsis.circle")
+                                    .font(.title3)
+                                    .foregroundStyle(.white.opacity(0.8))
+                                    .padding(4)
+                            }
+                        }
+                        .padding(10)
+                        .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    }
+                }
+            }
+        }
     }
 
     private var terminalCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            sectionTitle(
-                "ADB Command",
-                subtitle: adb.connectedBox.map { "Đã kết nối \($0.nickname) — nhập lệnh shell bên dưới" } ?? "Kết nối ADB thành công mới có thể nhập lệnh"
-            )
-            if !isConnected {
-                Label("Chưa kết nối Android Box nên khung nhập lệnh đang bị khóa.", systemImage: "lock.fill")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
-            }
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(quickCommands, id: \.self) { sample in
-                        Button(sample) { command = sample }
-                            .font(.caption.monospaced())
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .disabled(!isConnected || adb.isExecuting)
-                    }
-                }
-            }
-            HStack(alignment: .bottom, spacing: 8) {
-                TextField(
-                    isConnected ? "Ví dụ: getprop ro.product.model" : "Kết nối ADB để mở khóa nhập lệnh",
-                    text: $command,
-                    axis: .vertical
+        GlassCard {
+            VStack(alignment: .leading, spacing: 12) {
+                cardHeader(
+                    "Gửi lệnh ADB",
+                    subtitle: isConnected ? "Tự kèm mã thoát (exit code) để xác nhận thành công" : "Kết nối Android Box trước khi nhập lệnh"
                 )
-                .font(.system(.body, design: .monospaced)).lineLimit(2...5)
-                .textInputAutocapitalization(.never).autocorrectionDisabled()
-                .padding(11)
-                .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
-                .disabled(!isConnected || adb.isExecuting)
-                .onSubmit { sendCommand() }
-
-                Button { sendCommand() } label: {
-                    if adb.isExecuting { ProgressView().frame(width: 42, height: 42) }
-                    else { Image(systemName: "paperplane.fill").frame(width: 42, height: 42) }
+                if !isConnected {
+                    Label("Khung nhập lệnh đang khóa cho tới khi kết nối ADB.", systemImage: "lock.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.orange.opacity(0.15), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(!isConnected || adb.isExecuting || command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-            .opacity(isConnected ? 1.0 : 0.55)
-
-            Text("Có thể nhập lệnh shell trực tiếp hoặc dạng `adb shell getprop ro.product.model`.")
-                .font(.caption).foregroundStyle(.secondary)
-            if !adb.commandHistory.isEmpty {
-                HStack {
-                    Text("LỊCH SỬ LỆNH").font(.caption2.weight(.bold)).tracking(1).foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Xóa lịch sử") { adb.commandHistory.removeAll() }.font(.caption)
-                }
-                ForEach(adb.commandHistory) { entry in
-                    VStack(alignment: .leading, spacing: 7) {
-                        HStack {
-                            Text("$ \(entry.command)").font(.caption.monospaced().weight(.semibold)).lineLimit(3)
-                            Spacer()
-                            Text("\(entry.durationMs) ms").font(.caption2.monospaced()).foregroundStyle(.secondary)
-                            Image(systemName: entry.succeeded ? "checkmark.circle.fill" : "xmark.circle.fill")
-                                .foregroundStyle(entry.succeeded ? .green : .red)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(quickCommands, id: \.self) { sample in
+                            Button(sample) { command = sample }
+                                .font(.caption2.monospaced())
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(.white.opacity(0.12), in: Capsule())
+                                .foregroundStyle(.white.opacity(isConnected ? 0.95 : 0.45))
+                                .disabled(!isConnected || adb.isExecuting)
                         }
-                        Text(entry.output).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(10).background(Color.black.opacity(0.055), in: RoundedRectangle(cornerRadius: 8))
                     }
-                    .padding(.vertical, 5)
-                    Divider()
+                }
+                HStack(alignment: .bottom, spacing: 8) {
+                    TextField(
+                        isConnected ? "Ví dụ: getprop ro.product.model" : "Kết nối ADB để mở khóa",
+                        text: $command,
+                        axis: .vertical
+                    )
+                    .font(.system(.subheadline, design: .monospaced))
+                    .lineLimit(2...5)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .padding(11)
+                    .background(.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .disabled(!isConnected || adb.isExecuting)
+                    .onSubmit { sendCommand() }
+
+                    Button { sendCommand() } label: {
+                        if adb.isExecuting {
+                            ProgressView().tint(.white).frame(width: 44, height: 44)
+                        } else {
+                            Image(systemName: "paperplane.fill").foregroundStyle(.white).frame(width: 44, height: 44)
+                        }
+                    }
+                    .background(Color.cyan.opacity(isConnected ? 0.55 : 0.2), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .disabled(!isConnected || adb.isExecuting || command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                .opacity(isConnected ? 1 : 0.6)
+            }
+        }
+    }
+
+    private var commandHistoryCard: some View {
+        GlassCard {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    cardHeader("Kết quả lệnh", subtitle: "\(adb.commandHistory.count) lệnh đã gửi")
+                    Spacer()
+                    if !adb.commandHistory.isEmpty {
+                        Button("Xóa") { adb.commandHistory.removeAll() }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.red)
+                    }
+                }
+                if adb.commandHistory.isEmpty {
+                    Text("Chưa có lệnh nào được gửi.")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.65))
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(.vertical, 10)
+                } else {
+                    ForEach(adb.commandHistory) { entry in
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("$ \(entry.command)")
+                                    .font(.caption.monospaced().weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(2)
+                                Spacer()
+                                Text(entry.statusLabel)
+                                    .font(.system(size: 10, weight: .bold))
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background((entry.succeeded ? Color.green : Color.red).opacity(0.22), in: Capsule())
+                                    .foregroundStyle(entry.succeeded ? .green : .red)
+                            }
+                            Text(entry.output)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(.white.opacity(0.88))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(10)
+                                .background(.black.opacity(0.28), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                        .padding(.vertical, 4)
+                        Divider().overlay(.white.opacity(0.12))
+                    }
                 }
             }
         }
-        .padding(16).background(.background, in: RoundedRectangle(cornerRadius: 18)).overlay(RoundedRectangle(cornerRadius: 18).stroke(.quaternary))
+    }
+
+    private var liveOutputCard: some View {
+        GlassCard {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    cardHeader("Phản hồi trực tiếp từ Box", subtitle: adb.isExecuting ? "Đang nhận dữ liệu…" : "Hiển thị luồng stdout/stderr gần nhất")
+                    Spacer()
+                    if adb.isExecuting { ProgressView().tint(.cyan).scaleEffect(0.85) }
+                }
+                ScrollView {
+                    Text(adb.liveBoxOutput.isEmpty ? "(Đang chờ phản hồi từ Android Box…)" : adb.liveBoxOutput)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(adb.liveBoxOutput.isEmpty ? .white.opacity(0.5) : .green.opacity(0.95))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(minHeight: 72, maxHeight: 140)
+                .padding(10)
+                .background(.black.opacity(0.32), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+        }
     }
 
     private var adbLogCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                sectionTitle("LogADB", subtitle: "Theo dõi chi tiết lệnh đã gửi, kết nối và lỗi")
-                Spacer()
-                Button {
-                    UIPasteboard.general.string = adb.exportLogsText()
-                    showToast("Đã sao chép LogADB")
-                } label: {
-                    Image(systemName: "doc.on.doc")
+        GlassCard {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    cardHeader("LogADB", subtitle: "Tất cả lệnh, phản hồi Box và mã lỗi")
+                    Spacer()
+                    Button {
+                        UIPasteboard.general.string = adb.exportLogsText()
+                        showToast("Đã sao chép LogADB")
+                    } label: {
+                        Image(systemName: "doc.on.doc")
+                            .font(.caption.weight(.bold))
+                            .frame(width: 30, height: 30)
+                            .background(.white.opacity(0.14), in: Circle())
+                    }
+                    .disabled(adb.logs.isEmpty)
+                    Button(role: .destructive) { adb.clearLogs() } label: {
+                        Image(systemName: "trash")
+                            .font(.caption.weight(.bold))
+                            .frame(width: 30, height: 30)
+                            .background(Color.red.opacity(0.20), in: Circle())
+                    }
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(adb.logs.isEmpty)
-                .accessibilityLabel("Sao chép LogADB")
-                Button(role: .destructive) {
-                    adb.clearLogs()
-                } label: {
-                    Image(systemName: "trash")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .accessibilityLabel("Xóa LogADB")
-            }
 
-            Picker("Lọc log", selection: $logFilter) {
-                ForEach(LogFilter.allCases) { filter in
-                    Text(filter.rawValue).tag(filter)
+                Picker("Lọc log", selection: $logFilter) {
+                    ForEach(LogFilter.allCases) { Text($0.rawValue).tag($0) }
                 }
-            }
-            .pickerStyle(.segmented)
+                .pickerStyle(.segmented)
 
-            let items = filteredLogs
-            if items.isEmpty {
-                Text("Chưa có log nào phù hợp.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.vertical, 12)
-            } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 6) {
+                let items = filteredLogs
+                if items.isEmpty {
+                    Text("Chưa có log phù hợp.")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.65))
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(.vertical, 10)
+                } else {
+                    LazyVStack(alignment: .leading, spacing: 8) {
                         ForEach(items) { entry in
-                            VStack(alignment: .leading, spacing: 2) {
+                            VStack(alignment: .leading, spacing: 3) {
                                 HStack(spacing: 6) {
                                     Text(entry.formattedTime)
                                         .font(.system(size: 10, design: .monospaced))
-                                        .foregroundStyle(.secondary)
+                                        .foregroundStyle(.white.opacity(0.55))
                                     Text(entry.level.rawValue)
                                         .font(.system(size: 10, weight: .bold, design: .monospaced))
                                         .padding(.horizontal, 5)
                                         .padding(.vertical, 1)
-                                        .background(color(for: entry.level).opacity(0.16), in: RoundedRectangle(cornerRadius: 4))
+                                        .background(color(for: entry.level).opacity(0.25), in: RoundedRectangle(cornerRadius: 4))
                                         .foregroundStyle(color(for: entry.level))
                                     if let cmd = entry.command, !cmd.isEmpty {
                                         Text("$ \(cmd)")
                                             .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                            .foregroundStyle(.white)
                                             .lineLimit(1)
                                     }
                                 }
                                 Text(entry.message)
                                     .font(.system(size: 11, design: .monospaced))
-                                    .foregroundStyle(entry.level == .error ? .red : .primary)
+                                    .foregroundStyle(entry.level == .error ? .red.opacity(0.95) : .white.opacity(0.88))
                                     .textSelection(.enabled)
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.vertical, 4)
-                            Divider()
+                            Divider().overlay(.white.opacity(0.12))
                         }
                     }
                 }
-                .frame(maxHeight: 240)
-                .padding(10)
-                .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
             }
         }
-        .padding(16).background(.background, in: RoundedRectangle(cornerRadius: 18)).overlay(RoundedRectangle(cornerRadius: 18).stroke(.quaternary))
-    }
-
-    private var footer: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Label("Điều kiện kết nối", systemImage: "info.circle.fill").font(.caption.weight(.semibold))
-            Text("Android Box phải bật Wireless debugging hoặc ADB TCP/IP và cho phép khóa RSA của ứng dụng. Quét cổng chỉ tìm host đang mở cổng; ứng dụng xác minh ADB thực sự ở bước kết nối.")
-                .font(.caption).foregroundStyle(.secondary)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading).padding(12)
     }
 
     private var addBoxSheet: some View {
@@ -491,12 +771,10 @@ struct ContentView: View {
                     TextField("Cổng ADB", text: $manualPort).keyboardType(.numberPad)
                 }
                 if let manualError {
-                    Section {
-                        Text(manualError).font(.footnote).foregroundStyle(.red)
-                    }
+                    Section { Text(manualError).font(.footnote).foregroundStyle(.red) }
                 }
                 Section {
-                    Text("IP mặc định được điền theo dải mạng modem (\(scanner.defaultManualIPPrefix)x). Cổng mặc định là 5555.")
+                    Text("IP mặc định theo dải modem (\(scanner.defaultManualIPPrefix)x). Cổng mặc định 5555.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
             }
@@ -506,9 +784,7 @@ struct ContentView: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Hủy") { showAdd = false } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Lưu & kết nối") {
-                        if connectManualIP() {
-                            showAdd = false
-                        }
+                        if connectManualIP() { showAdd = false }
                     }
                 }
             }
@@ -519,14 +795,15 @@ struct ContentView: View {
     private var filteredLogs: [ADBLogEntry] {
         switch logFilter {
         case .all: return adb.logs
-        case .commands: return adb.logs.filter { $0.level == .command || $0.level == .output }
+        case .commands: return adb.logs.filter { $0.level == .command }
+        case .responses: return adb.logs.filter { $0.level == .output }
         case .errors: return adb.logs.filter { $0.level == .error || $0.level == .warning }
         }
     }
 
     private func color(for level: ADBLogLevel) -> Color {
         switch level {
-        case .info: return .blue
+        case .info: return .cyan
         case .command: return .purple
         case .output: return .green
         case .warning: return .orange
@@ -534,10 +811,10 @@ struct ContentView: View {
         }
     }
 
-    private func sectionTitle(_ title: String, subtitle: String) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(title).font(.headline)
-            Text(subtitle).font(.caption).foregroundStyle(.secondary)
+    private func cardHeader(_ title: String, subtitle: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title).font(.headline).foregroundStyle(.white)
+            Text(subtitle).font(.caption).foregroundStyle(.white.opacity(0.68))
         }
     }
 
@@ -564,14 +841,16 @@ struct ContentView: View {
 
     private func triggerMuteYouTubeReading() {
         let target = isConnected ? nil : resolveShortcutTargetBox()
-        Task { await adb.runMuteYouTubeReading(targetBox: target) }
+        Task {
+            await adb.runMuteYouTubeReading(targetBox: target)
+        }
     }
 
     @discardableResult
     private func connectManualIP() -> Bool {
         let cleanHost = manualHost.trimmingCharacters(in: .whitespacesAndNewlines)
         guard NetworkScanner.isValidIPv4(cleanHost) else {
-            let msg = "Địa chỉ IP không hợp lệ. Ví dụ: \(scanner.defaultManualIPPrefix)100"
+            let msg = "IP không hợp lệ. Ví dụ: \(scanner.defaultManualIPPrefix)100"
             manualError = msg
             adb.log(.error, msg)
             return false
