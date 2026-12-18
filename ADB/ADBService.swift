@@ -2,6 +2,16 @@ import Foundation
 import Combine
 import Security
 
+struct BoxHealthInfo {
+    var model: String = "—"
+    var androidVersion: String = "—"
+    var cpuTemp: String = "—"
+    var ramSummary: String = "—"
+    var storageSummary: String = "—"
+    var uptime: String = "—"
+    var checkedAt: Date = .now
+}
+
 @MainActor
 final class ADBService: ObservableObject {
     @Published private(set) var connectedBox: AndroidBox?
@@ -139,6 +149,12 @@ final class ADBService: ObservableObject {
 
     @Published private(set) var isBatchRunning = false
     @Published private(set) var batchProgressText = ""
+    @Published private(set) var healthInfo: BoxHealthInfo?
+    @Published private(set) var isCheckingHealth = false
+    @Published private(set) var isInstallingAPK = false
+    @Published private(set) var apkProgressText = ""
+    @Published private(set) var installedApps: [String] = []
+    @Published private(set) var isLoadingApps = false
 
     /// Cố gắng lấy địa chỉ MAC mặc định (ưu tiên eth0 -> ro.boot.mac -> wlan0 -> ip link)
     func fetchMACAddress() async -> String? {
@@ -178,6 +194,170 @@ final class ADBService: ObservableObject {
             log(.output, "Đã gửi phím: \(label) (keyevent \(code))")
         } catch {
             log(.error, "Lỗi gửi phím \(label): \(error.localizedDescription)")
+        }
+    }
+
+    // MARK: - Công cụ kỹ thuật: Sức khoẻ Box, Cài APK, Quản lý App
+
+    func fetchHealthReport() async -> BoxHealthInfo? {
+        guard let box = connectedBox else { return nil }
+        isCheckingHealth = true
+        defer { isCheckingHealth = false }
+
+        let probe = """
+        echo MODEL=$(getprop ro.product.model 2>/dev/null);
+        echo AND=$(getprop ro.build.version.release 2>/dev/null);
+        echo TEMP=$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null || echo "");
+        echo MEM=$(grep -E "MemTotal|MemAvailable|MemFree" /proc/meminfo 2>/dev/null | tr '\n' ';');
+        echo DISK=$(df -h /data 2>/dev/null | tail -n 1);
+        echo UP=$(uptime 2>/dev/null | sed 's/.*up //; s/,.*//')
+        """
+        do {
+            let activeClient: DirectADBClient
+            if let existing = client, existing.isConnected {
+                activeClient = existing
+            } else {
+                let fresh = try await makeClient(host: box.host, port: box.port, timeout: 10)
+                client = fresh
+                activeClient = fresh
+            }
+            let out = try await activeClient.executeShell(probe.replacingOccurrences(of: "
+", with: " "), timeout: 10)
+            var info = BoxHealthInfo()
+            for line in out.components(separatedBy: .newlines) {
+                let t = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                if t.hasPrefix("MODEL=") {
+                    let v = String(t.dropFirst(6)).trimmingCharacters(in: .whitespaces)
+                    if !v.isEmpty { info.model = v }
+                } else if t.hasPrefix("AND=") {
+                    let v = String(t.dropFirst(4)).trimmingCharacters(in: .whitespaces)
+                    if !v.isEmpty { info.androidVersion = "Android \(v)" }
+                } else if t.hasPrefix("TEMP=") {
+                    let raw = String(t.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+                    if let num = Double(raw), num > 0 {
+                        let celsius = num > 1000 ? num / 1000.0 : num
+                        info.cpuTemp = String(format: "%.1f °C", celsius)
+                    }
+                } else if t.hasPrefix("MEM=") {
+                    let memRaw = String(t.dropFirst(4))
+                    var totalKB = 0.0
+                    var availKB = 0.0
+                    for part in memRaw.split(separator: ";") {
+                        let digits = part.filter { $0.isNumber }
+                        if part.contains("MemTotal"), let v = Double(digits) { totalKB = v }
+                        if part.contains("MemAvailable"), let v = Double(digits) { availKB = v }
+                        if availKB == 0, part.contains("MemFree"), let v = Double(digits) { availKB = v }
+                    }
+                    if totalKB > 0 {
+                        let totalMB = Int(totalKB / 1024)
+                        let freeMB = Int(availKB / 1024)
+                        let usedMB = max(0, totalMB - freeMB)
+                        info.ramSummary = "\(usedMB)/\(totalMB) MB (trống \(freeMB) MB)"
+                    }
+                } else if t.hasPrefix("DISK=") {
+                    let cols = String(t.dropFirst(5)).split(whereSeparator: { $0.isWhitespace }).map(String.init)
+                    if cols.count >= 4 {
+                        info.storageSummary = "Trống \(cols[3]) / \(cols[1])"
+                    }
+                } else if t.hasPrefix("UP=") {
+                    let v = String(t.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+                    if !v.isEmpty { info.uptime = v }
+                }
+            }
+            healthInfo = info
+            log(.info, "Đã kiểm tra sức khoẻ Box: \(info.model) · \(info.androidVersion) · \(info.cpuTemp)")
+            return info
+        } catch {
+            log(.error, "Lỗi kiểm tra sức khoẻ Box: \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    func installAPK(data: Data, fileName: String) async -> (Bool, String) {
+        guard let box = connectedBox else {
+            return (false, "Hãy kết nối ADB trước khi cài APK.")
+        }
+        isInstallingAPK = true
+        apkProgressText = "Đang đẩy \(fileName) (\(data.count / 1024) KB)…"
+        defer {
+            isInstallingAPK = false
+            apkProgressText = ""
+        }
+
+        let remotePath = "/data/local/tmp/adbbox_install.apk"
+        do {
+            let activeClient: DirectADBClient
+            if let existing = client, existing.isConnected {
+                activeClient = existing
+            } else {
+                let fresh = try await makeClient(host: box.host, port: box.port, timeout: 15)
+                client = fresh
+                activeClient = fresh
+            }
+            log(.info, "Đẩy APK lên Box: \(fileName) (\(data.count / 1024) KB)")
+            try await activeClient.pushFile(data: data, remotePath: remotePath)
+            apkProgressText = "Đang cài đặt trên Box…"
+            log(.command, "adb shell pm install -r -d \(remotePath)", command: "pm install -r -d \(remotePath)")
+            let out = try await activeClient.executeShell("pm install -r -d \(remotePath)", timeout: 90)
+            _ = try? await activeClient.executeShell("rm -f \(remotePath)", timeout: 5)
+            let trimmed = out.trimmingCharacters(in: .whitespacesAndNewlines)
+            let ok = trimmed.localizedCaseInsensitiveContains("Success")
+            if ok {
+                log(.output, "Cài APK thành công: \(fileName)")
+                return (true, "Đã cài đặt thành công \(fileName)!")
+            } else {
+                log(.error, "Cài APK thất bại: \(trimmed)")
+                return (false, trimmed.isEmpty ? "Cài đặt thất bại." : trimmed)
+            }
+        } catch {
+            log(.error, "Lỗi cài APK: \(error.localizedDescription)")
+            return (false, error.localizedDescription)
+        }
+    }
+
+    func fetchInstalledApps() async {
+        guard let box = connectedBox else { return }
+        isLoadingApps = true
+        defer { isLoadingApps = false }
+
+        do {
+            let activeClient: DirectADBClient
+            if let existing = client, existing.isConnected {
+                activeClient = existing
+            } else {
+                let fresh = try await makeClient(host: box.host, port: box.port, timeout: 10)
+                client = fresh
+                activeClient = fresh
+            }
+            let out = try await activeClient.executeShell("pm list packages -3", timeout: 12)
+            let list = out.components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { $0.hasPrefix("package:") }
+                .map { String($0.dropFirst(8)) }
+                .sorted()
+            installedApps = list
+            log(.info, "Đã tải \(list.count) ứng dụng người dùng trên Box.")
+        } catch {
+            log(.error, "Lỗi tải danh sách app: \(error.localizedDescription)")
+        }
+    }
+
+    func openApp(_ pkg: String) async {
+        await runRawShell("monkey -p \(pkg) -c android.intent.category.LAUNCHER 1", recordHistory: false)
+    }
+
+    func forceStopApp(_ pkg: String) async {
+        await runRawShell("am force-stop \(pkg)", recordHistory: false)
+    }
+
+    func clearAppData(_ pkg: String) async {
+        await runRawShell("pm clear \(pkg)", recordHistory: false)
+    }
+
+    func uninstallApp(_ pkg: String) async {
+        let res = await runRawShell("pm uninstall \(pkg)", recordHistory: false)
+        if res?.succeeded == true {
+            installedApps.removeAll { $0 == pkg }
         }
     }
 

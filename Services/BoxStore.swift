@@ -518,6 +518,80 @@ final class BoxStore: ObservableObject {
         return Data(content.utf8)
     }
 
+    // MARK: - Export Excel thật (.xlsx OpenXML có tô màu, canh cột, AutoFilter)
+
+    func exportExcelXLSXData(range: ExportDateRange = .all) -> Data {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "dd/MM/yyyy HH:mm"
+        let list = boxes(in: range)
+
+        let headers = [
+            "STT", "Tên hiển thị", "IP", "Cổng", "Địa chỉ MAC", "Trạng thái",
+            "Ghi chú", "Thời gian hoàn tất", "Địa chỉ vị trí", "Vĩ độ", "Kinh độ", "Link Google Maps"
+        ]
+        let widths: [Double] = [6, 22, 16, 8, 20, 16, 24, 18, 34, 12, 12, 34]
+
+        let rows: [[XLSXExporter.Cell]] = list.enumerated().map { index, box in
+            let status = box.isCompleted ? "Đã làm xong" : "Chưa làm"
+            let statusStyle = box.isCompleted ? 2 : 3
+            let completedStr = box.completedAt.map { formatter.string(from: $0) } ?? ""
+            let latStr = box.latitude.map { String(format: "%.6f", $0) } ?? ""
+            let lonStr = box.longitude.map { String(format: "%.6f", $0) } ?? ""
+            let mapStr = box.mapsURL?.absoluteString ?? ""
+
+            return [
+                XLSXExporter.Cell(String(index + 1)),
+                XLSXExporter.Cell(box.displayTitle),
+                XLSXExporter.Cell(box.host),
+                XLSXExporter.Cell(String(box.port)),
+                XLSXExporter.Cell(box.macAddress ?? ""),
+                XLSXExporter.Cell(status, style: statusStyle),
+                XLSXExporter.Cell(box.note ?? ""),
+                XLSXExporter.Cell(completedStr),
+                XLSXExporter.Cell(box.locationName ?? ""),
+                XLSXExporter.Cell(latStr),
+                XLSXExporter.Cell(lonStr),
+                XLSXExporter.Cell(mapStr)
+            ]
+        }
+
+        return XLSXExporter.buildWorkbook(sheetName: "BaoCao ADB", headers: headers, rows: rows, columnWidths: widths)
+    }
+
+    func exportInstallationsExcelXLSXData(range: ExportDateRange = .all) -> Data {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "dd/MM/yyyy HH:mm"
+        let list = installations(in: range)
+
+        let headers = [
+            "STT", "Địa chỉ lắp đặt", "Phòng", "Địa chỉ MAC", "Dịch vụ chạy",
+            "Email", "Ghi chú", "Thời gian lắp đặt", "Vĩ độ", "Kinh độ", "Link Google Maps"
+        ]
+        let widths: [Double] = [6, 36, 12, 20, 22, 24, 24, 18, 12, 12, 34]
+
+        let rows: [[XLSXExporter.Cell]] = list.enumerated().map { index, item in
+            let latStr = item.latitude.map { String(format: "%.6f", $0) } ?? ""
+            let lonStr = item.longitude.map { String(format: "%.6f", $0) } ?? ""
+            let mapStr = item.mapsURL?.absoluteString ?? ""
+
+            return [
+                XLSXExporter.Cell(String(index + 1)),
+                XLSXExporter.Cell(item.address),
+                XLSXExporter.Cell(item.room ?? ""),
+                XLSXExporter.Cell(item.macAddress),
+                XLSXExporter.Cell(item.service.rawValue, style: 4),
+                XLSXExporter.Cell(item.email ?? ""),
+                XLSXExporter.Cell(item.note ?? ""),
+                XLSXExporter.Cell(formatter.string(from: item.installedAt)),
+                XLSXExporter.Cell(latStr),
+                XLSXExporter.Cell(lonStr),
+                XLSXExporter.Cell(mapStr)
+            ]
+        }
+
+        return XLSXExporter.buildWorkbook(sheetName: "LapDat Box", headers: headers, rows: rows, columnWidths: widths)
+    }
+
     private static func csvEscape(_ value: String) -> String {
         if value.contains(",") || value.contains("\"") || value.contains("\n") || value.contains("\r") {
             return "\"" + value.replacingOccurrences(of: "\"", with: "\"\"") + "\""

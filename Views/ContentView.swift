@@ -27,6 +27,8 @@ private enum DockTab: String, CaseIterable, Identifiable {
 
 private enum CommandSubTab: String, CaseIterable, Identifiable {
     case shell = "Gửi lệnh"
+    case tools = "Công cụ"
+    case apps = "Ứng dụng"
     case logs = "LogADB"
 
     var id: String { rawValue }
@@ -64,19 +66,52 @@ private enum BackupSubTab: String, CaseIterable, Identifiable {
 }
 
 private enum FBTheme {
-    static let canvas = Color(red: 0.941, green: 0.949, blue: 0.961)      // #F0F2F5
-    static let card = Color.white                                        // #FFFFFF
-    static let border = Color(red: 0.894, green: 0.902, blue: 0.922)     // #E4E6EB
-    static let inputBg = Color(red: 0.941, green: 0.949, blue: 0.961)    // #F0F2F5
+    private static func adaptive(light: UIColor, dark: UIColor) -> Color {
+        Color(UIColor { traits in
+            traits.userInterfaceStyle == .dark ? dark : light
+        })
+    }
+
+    static let canvas = adaptive(
+        light: UIColor(red: 0.941, green: 0.949, blue: 0.961, alpha: 1),
+        dark: UIColor(red: 0.094, green: 0.098, blue: 0.102, alpha: 1)
+    )
+    static let card = adaptive(
+        light: .white,
+        dark: UIColor(red: 0.141, green: 0.145, blue: 0.149, alpha: 1)
+    )
+    static let border = adaptive(
+        light: UIColor(red: 0.894, green: 0.902, blue: 0.922, alpha: 1),
+        dark: UIColor(red: 0.227, green: 0.231, blue: 0.235, alpha: 1)
+    )
+    static let inputBg = adaptive(
+        light: UIColor(red: 0.941, green: 0.949, blue: 0.961, alpha: 1),
+        dark: UIColor(red: 0.227, green: 0.231, blue: 0.235, alpha: 1)
+    )
     static let blue = Color(red: 0.094, green: 0.467, blue: 0.949)       // #1877F2
-    static let blueSoft = Color(red: 0.906, green: 0.953, blue: 1.0)     // #E7F3FF
+    static let blueSoft = adaptive(
+        light: UIColor(red: 0.906, green: 0.953, blue: 1.0, alpha: 1),
+        dark: UIColor(red: 0.102, green: 0.200, blue: 0.341, alpha: 1)
+    )
     static let green = Color(red: 0.192, green: 0.635, blue: 0.298)      // #31A24C
-    static let greenSoft = Color(red: 0.902, green: 0.961, blue: 0.914)
+    static let greenSoft = adaptive(
+        light: UIColor(red: 0.902, green: 0.961, blue: 0.914, alpha: 1),
+        dark: UIColor(red: 0.094, green: 0.243, blue: 0.133, alpha: 1)
+    )
     static let red = Color(red: 0.980, green: 0.220, blue: 0.243)        // #FA383E
-    static let redSoft = Color(red: 1.0, green: 0.918, blue: 0.922)
-    static let amber = Color(red: 0.851, green: 0.525, blue: 0.024)
-    static let textPrimary = Color(red: 0.110, green: 0.118, blue: 0.129)// #1C1E21
-    static let textSecondary = Color(red: 0.396, green: 0.404, blue: 0.420)// #65676B
+    static let redSoft = adaptive(
+        light: UIColor(red: 1.0, green: 0.918, blue: 0.922, alpha: 1),
+        dark: UIColor(red: 0.310, green: 0.118, blue: 0.125, alpha: 1)
+    )
+    static let amber = Color(red: 1.0, green: 0.584, blue: 0.0)          // #FF9500
+    static let textPrimary = adaptive(
+        light: UIColor(red: 0.110, green: 0.118, blue: 0.129, alpha: 1),
+        dark: UIColor(red: 0.894, green: 0.902, blue: 0.922, alpha: 1)
+    )
+    static let textSecondary = adaptive(
+        light: UIColor(red: 0.396, green: 0.404, blue: 0.420, alpha: 1),
+        dark: UIColor(red: 0.690, green: 0.702, blue: 0.722, alpha: 1)
+    )
     static let terminalBg = Color(red: 0.094, green: 0.098, blue: 0.102) // #18191A
     static let terminalGreen = Color(red: 0.329, green: 0.898, blue: 0.545)
     static let terminalBlue = Color(red: 0.431, green: 0.718, blue: 1.0)
@@ -114,6 +149,9 @@ struct ContentView: View {
     @StateObject private var adb = ADBService()
     @StateObject private var locationService = LocationService()
 
+    @AppStorage("adbbox.darkMode") private var isDarkMode = false
+    @State private var showAPKImporter = false
+    @State private var appSearchText = ""
     @State private var selectedTab: DockTab = .connect
     @State private var commandSubTab: CommandSubTab = .shell
     @State private var backupSubTab: BackupSubTab = .report
@@ -286,7 +324,7 @@ struct ContentView: View {
             bottomDock
         }
         .ignoresSafeArea(.container, edges: .bottom)
-        .preferredColorScheme(.light)
+        .preferredColorScheme(isDarkMode ? .dark : .light)
         .onAppear {
             if manualHost.isEmpty {
                 manualHost = scanner.defaultManualIPPrefix
@@ -385,6 +423,31 @@ struct ContentView: View {
                 showNotice("Lỗi chọn file", error.localizedDescription)
             }
         }
+        .fileImporter(
+            isPresented: $showAPKImporter,
+            allowedContentTypes: [UTType(filenameExtension: "apk") ?? .data],
+            allowsMultipleSelection: false
+        ) { result in
+            switch result {
+            case .success(let urls):
+                guard let url = urls.first else { return }
+                let didStart = url.startAccessingSecurityScopedResource()
+                defer { if didStart { url.stopAccessingSecurityScopedResource() } }
+                do {
+                    let data = try Data(contentsOf: url)
+                    let name = url.lastPathComponent
+                    Task {
+                        let (ok, msg) = await adb.installAPK(data: data, fileName: name)
+                        showNotice(ok ? "Cài APK thành công" : "Cài APK thất bại", msg)
+                    }
+                } catch {
+                    showNotice("Không đọc được file APK", error.localizedDescription)
+                }
+            case .failure(let error):
+                showNotice("Lỗi chọn file APK", error.localizedDescription)
+            }
+        }
+
     }
 
     // MARK: - Helpers
@@ -433,12 +496,12 @@ struct ContentView: View {
     }
 
     private func exportExcelCSV() {
-        let data = store.exportExcelCSVData(range: exportRange)
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("ADB-BOX-BaoCao-\(Self.fileDateStamp()).csv")
+        let data = store.exportExcelXLSXData(range: exportRange)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("ADB-BOX-BaoCao-\(Self.fileDateStamp()).xlsx")
         do {
             try data.write(to: url, options: .atomic)
             shareItem = ShareFileItem(url: url)
-            adb.log(.info, "Đã xuất báo cáo Excel (\(exportRange.rawValue)): \(url.lastPathComponent)")
+            adb.log(.info, "Đã xuất báo cáo Excel .xlsx (\(exportRange.rawValue)): \(url.lastPathComponent)")
         } catch {
             showNotice("Lỗi xuất Excel", error.localizedDescription)
         }
@@ -1081,14 +1144,19 @@ struct ContentView: View {
             }
         }
 
-        if commandSubTab == .shell {
+        switch commandSubTab {
+        case .shell:
             terminalCard
             macrosCard
             liveOutputCard
             if !adb.commandHistory.isEmpty {
                 commandHistoryCard
             }
-        } else {
+        case .tools:
+            toolsTabContent
+        case .apps:
+            appsTabContent
+        case .logs:
             logsTabContent
         }
     }
@@ -1197,6 +1265,201 @@ struct ContentView: View {
             }
         }
         .fbCardStyle()
+    }
+
+    // MARK: - Tab con Công cụ: Chẩn đoán sức khoẻ Box & Cài nhanh APK
+
+    @ViewBuilder
+    private var toolsTabContent: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Chẩn đoán sức khoẻ Box", systemImage: "heart.text.square.fill")
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundColor(FBTheme.textPrimary)
+                Spacer()
+                Button {
+                    Task { _ = await adb.fetchHealthReport() }
+                } label: {
+                    HStack(spacing: 5) {
+                        if adb.isCheckingHealth {
+                            ProgressView().tint(.white).scaleEffect(0.75)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                        Text(adb.isCheckingHealth ? "Đang đo…" : "Kiểm tra")
+                    }
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(isConnected ? FBTheme.blue : FBTheme.textSecondary.opacity(0.4))
+                    .clipShape(Capsule())
+                }
+                .disabled(!isConnected || adb.isCheckingHealth)
+            }
+
+            if let info = adb.healthInfo {
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                    healthTile(title: "Model", value: info.model, icon: "tv.fill", color: FBTheme.blue)
+                    healthTile(title: "Phiên bản", value: info.androidVersion, icon: "gearshape.fill", color: FBTheme.green)
+                    healthTile(title: "Nhiệt độ CPU", value: info.cpuTemp, icon: "thermometer.medium", color: FBTheme.amber)
+                    healthTile(title: "Uptime", value: info.uptime, icon: "clock.fill", color: FBTheme.blue)
+                }
+                VStack(alignment: .leading, spacing: 5) {
+                    Label("RAM: \(info.ramSummary)", systemImage: "memorychip.fill")
+                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                        .foregroundColor(FBTheme.textPrimary)
+                    Label("Bộ nhớ /data: \(info.storageSummary)", systemImage: "internaldrive.fill")
+                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                        .foregroundColor(FBTheme.textPrimary)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(FBTheme.inputBg)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            } else {
+                Text(isConnected ? "Bấm Kiểm tra để xem Model, Android, Nhiệt độ CPU, RAM, Bộ nhớ và Uptime của Box." : "Hãy kết nối ADB ở mục Kết nối trước.")
+                    .font(.system(size: 12))
+                    .foregroundColor(FBTheme.textSecondary)
+            }
+        }
+        .fbCardStyle()
+
+        VStack(alignment: .leading, spacing: 10) {
+            Label("Cài nhanh APK từ iPhone", systemImage: "arrow.down.app.fill")
+                .font(.system(size: 15, weight: .bold))
+                .foregroundColor(FBTheme.textPrimary)
+
+            Text("Chọn tệp .apk trong ứng dụng Tệp trên iPhone, app sẽ tự đẩy sang Box và chạy pm install -r -d.")
+                .font(.system(size: 12))
+                .foregroundColor(FBTheme.textSecondary)
+
+            if adb.isInstallingAPK {
+                HStack(spacing: 8) {
+                    ProgressView().scaleEffect(0.85)
+                    Text(adb.apkProgressText)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(FBTheme.blue)
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(FBTheme.blueSoft)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+
+            Button {
+                showAPKImporter = true
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "folder.badge.plus")
+                    Text("Chọn file .apk và cài lên Box")
+                }
+                .font(.system(size: 14, weight: .bold))
+                .foregroundColor(.white)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 11)
+                .background(isConnected ? FBTheme.green : FBTheme.textSecondary.opacity(0.4))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+            .disabled(!isConnected || adb.isInstallingAPK)
+        }
+        .fbCardStyle()
+    }
+
+    private func healthTile(title: String, value: String, icon: String, color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 4) {
+                Image(systemName: icon).font(.system(size: 11)).foregroundColor(color)
+                Text(title).font(.system(size: 11, weight: .medium)).foregroundColor(FBTheme.textSecondary)
+            }
+            Text(value)
+                .font(.system(size: 13, weight: .bold))
+                .foregroundColor(FBTheme.textPrimary)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(9)
+        .background(FBTheme.inputBg)
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    // MARK: - Tab con Ứng dụng: Quản lý ứng dụng trên Box
+
+    @ViewBuilder
+    private var appsTabContent: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Ứng dụng trên Box (\(adb.installedApps.count))", systemImage: "square.grid.2x2.fill")
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundColor(FBTheme.textPrimary)
+                Spacer()
+                Button {
+                    Task { await adb.fetchInstalledApps() }
+                } label: {
+                    Text(adb.isLoadingApps ? "Đang tải…" : "Làm mới")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(isConnected ? FBTheme.blue : FBTheme.textSecondary.opacity(0.4))
+                        .clipShape(Capsule())
+                }
+                .disabled(!isConnected || adb.isLoadingApps)
+            }
+
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass").font(.system(size: 12)).foregroundColor(FBTheme.textSecondary)
+                TextField("Tìm tên package (vd: youtube, netflix…)", text: $appSearchText)
+                    .font(.system(size: 12))
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(FBTheme.inputBg)
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+
+            let q = appSearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let apps = q.isEmpty ? adb.installedApps : adb.installedApps.filter { $0.lowercased().contains(q) }
+
+            if apps.isEmpty {
+                Text(isConnected ? "Bấm Làm mới để liệt kê các ứng dụng người dùng đã cài trên Box." : "Hãy kết nối ADB trước.")
+                    .font(.system(size: 12))
+                    .foregroundColor(FBTheme.textSecondary)
+                    .padding(.vertical, 10)
+            } else {
+                ForEach(apps, id: \.self) { pkg in
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(pkg)
+                            .font(.system(size: 12.5, weight: .bold, design: .monospaced))
+                            .foregroundColor(FBTheme.textPrimary)
+                            .lineLimit(1)
+                        HStack(spacing: 6) {
+                            appActionBtn("Mở", color: FBTheme.blue) { Task { await adb.openApp(pkg) } }
+                            appActionBtn("Ép dừng", color: FBTheme.amber) { Task { await adb.forceStopApp(pkg) } }
+                            appActionBtn("Xoá DL", color: FBTheme.textSecondary) { Task { await adb.clearAppData(pkg) } }
+                            appActionBtn("Gỡ", color: FBTheme.red) { Task { await adb.uninstallApp(pkg) } }
+                        }
+                    }
+                    .padding(9)
+                    .background(FBTheme.inputBg.opacity(0.7))
+                    .clipShape(RoundedRectangle(cornerRadius: 9))
+                }
+            }
+        }
+        .fbCardStyle()
+    }
+
+    private func appActionBtn(_ title: String, color: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 11, weight: .bold))
+                .foregroundColor(color)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 6)
+                .background(color.opacity(0.12))
+                .clipShape(RoundedRectangle(cornerRadius: 7))
+        }
     }
 
     private var liveOutputCard: some View {
@@ -1388,7 +1651,7 @@ struct ContentView: View {
         .fbCardStyle()
 
         VStack(alignment: .leading, spacing: 10) {
-            Label("Xuất báo cáo Excel (.csv UTF-8)", systemImage: "tablecells.fill")
+            Label("Xuất báo cáo Excel (.xlsx)", systemImage: "tablecells.fill")
                 .font(.system(size: 15, weight: .bold))
                 .foregroundColor(FBTheme.textPrimary)
 
@@ -1729,12 +1992,12 @@ struct ContentView: View {
     }
 
     private func exportInstallationsExcelCSV() {
-        let data = store.exportInstallationsExcelCSVData(range: installExportRange)
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("ADB-BOX-LapDat-\(Self.fileDateStamp()).csv")
+        let data = store.exportInstallationsExcelXLSXData(range: installExportRange)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("ADB-BOX-LapDat-\(Self.fileDateStamp()).xlsx")
         do {
             try data.write(to: url, options: .atomic)
             shareItem = ShareFileItem(url: url)
-            adb.log(.info, "Đã xuất báo cáo lắp đặt (\(installExportRange.rawValue)): \(url.lastPathComponent)")
+            adb.log(.info, "Đã xuất báo cáo lắp đặt .xlsx (\(installExportRange.rawValue)): \(url.lastPathComponent)")
         } catch {
             showNotice("Lỗi xuất báo cáo lắp đặt", error.localizedDescription)
         }
@@ -2027,7 +2290,7 @@ struct ContentView: View {
     private var installListAndExportSection: some View {
         // Xuất báo cáo Excel lắp đặt RIÊNG BIỆT với báo cáo ADB
         VStack(alignment: .leading, spacing: 10) {
-            Label("Xuất báo cáo Lắp đặt (.csv UTF-8)", systemImage: "doc.richtext.fill")
+            Label("Xuất báo cáo Lắp đặt (.xlsx)", systemImage: "doc.richtext.fill")
                 .font(.system(size: 14, weight: .bold))
                 .foregroundColor(FBTheme.textPrimary)
 
@@ -2183,6 +2446,24 @@ struct ContentView: View {
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 10)
+        .fbCardStyle()
+
+        VStack(alignment: .leading, spacing: 8) {
+            Label("Giao diện hiển thị", systemImage: isDarkMode ? "moon.fill" : "sun.max.fill")
+                .font(.system(size: 15, weight: .bold))
+                .foregroundColor(FBTheme.textPrimary)
+            Toggle(isOn: $isDarkMode) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Chế độ Tối (Dark Mode)")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundColor(FBTheme.textPrimary)
+                    Text("Giảm chói mắt khi làm việc buổi tối hoặc trong phòng kỹ thuật.")
+                        .font(.system(size: 11))
+                        .foregroundColor(FBTheme.textSecondary)
+                }
+            }
+            .tint(FBTheme.blue)
+        }
         .fbCardStyle()
 
         VStack(alignment: .leading, spacing: 8) {
