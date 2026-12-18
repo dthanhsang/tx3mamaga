@@ -60,12 +60,12 @@ final class ADBService: ObservableObject {
             let keyPair = try keyStore.loadOrCreate()
             log(.output, "Khóa RSA ADB sẵn sàng.")
 
-            let adb = try AdbConnection.Builder()
-                .setHost(cleanHost)
-                .setPort(box.port)
-                .setKeyPair(keyPair)
-                .setDeviceName("ADBBox-iPhone")
-                .build()
+            var builder = AdbConnection.Builder()
+            _ = builder.setHost(cleanHost)
+            _ = builder.setPort(box.port)
+            _ = builder.setKeyPair(keyPair)
+            _ = builder.setDeviceName("ADBBox-iPhone")
+            let adb = try builder.build()
 
             log(.info, "Đang gửi bắt tay ADB (timeout 45s). Nếu là lần đầu, hãy nhấn Allow trên Android Box.")
             let ok = try await adb.connect(timeout: 45, throwOnUnauthorised: false)
