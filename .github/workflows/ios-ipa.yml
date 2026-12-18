@@ -24,7 +24,6 @@ jobs:
     timeout-minutes: 45
 
     env:
-      SCHEME: MyApp
       CONFIGURATION: Release
 
     steps:
@@ -36,7 +35,7 @@ jobs:
           xcodebuild -version
           xcodebuild -showsdks
 
-      - name: Find project
+      - name: Find project and scheme
         id: project
         shell: bash
         run: |
@@ -49,19 +48,55 @@ jobs:
             -not -path "*/Pods/*" | head -n 1)
 
           if [[ -n "$WORKSPACE" ]]; then
-            echo "kind=workspace" >> "$GITHUB_OUTPUT"
-            echo "path=$WORKSPACE" >> "$GITHUB_OUTPUT"
+            KIND="workspace"
+            PATH_VALUE="$WORKSPACE"
+            LIST_ARGS=(-workspace "$WORKSPACE")
           elif [[ -n "$PROJECT" ]]; then
-            echo "kind=project" >> "$GITHUB_OUTPUT"
-            echo "path=$PROJECT" >> "$GITHUB_OUTPUT"
+            KIND="project"
+            PATH_VALUE="$PROJECT"
+            LIST_ARGS=(-project "$PROJECT")
           else
-            echo "Không tìm thấy Xcode project"
+            echo "::error::Không tìm thấy Xcode project"
             exit 1
           fi
+
+          echo "kind=$KIND" >> "$GITHUB_OUTPUT"
+          echo "path=$PATH_VALUE" >> "$GITHUB_OUTPUT"
+
+          echo "Đang kiểm tra Scheme..."
+          xcodebuild -list "${LIST_ARGS[@]}"
+
+          if [[ "$KIND" == "workspace" ]]; then
+            SCHEME_LIST=$(xcodebuild -list -json \
+              -workspace "$PATH_VALUE")
+          else
+            SCHEME_LIST=$(xcodebuild -list -json \
+              -project "$PATH_VALUE")
+          fi
+
+          SCHEME=$(echo "$SCHEME_LIST" | \
+            python3 -c '
+          import json,sys
+          data=json.load(sys.stdin)
+          schemes=data.get("workspace",data.get("project",{})).get("schemes",[])
+          print(schemes[0] if schemes else "")
+          ')
+
+          if [[ -z "$SCHEME" ]]; then
+            echo "::error::Không tìm thấy Scheme. Hãy kiểm tra Shared Schemes trong Xcode."
+            exit 1
+          fi
+
+          echo "scheme=$SCHEME" >> "$GITHUB_OUTPUT"
+          echo "Đã chọn Scheme: $SCHEME"
 
       - name: Resolve packages
         shell: bash
         run: |
+          set -euo pipefail
+
+          SCHEME="${{ steps.project.outputs.scheme }}"
+
           if [[ "${{ steps.project.outputs.kind }}" == "workspace" ]]; then
             xcodebuild -resolvePackageDependencies \
               -workspace "${{ steps.project.outputs.path }}" \
@@ -76,6 +111,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+
+          SCHEME="${{ steps.project.outputs.scheme }}"
 
           COMMON_ARGS=(
             -scheme "$SCHEME"
@@ -110,19 +147,21 @@ jobs:
             -name "*.app" -type d | head -n 1)
 
           if [[ -z "$APP" ]]; then
-            echo "Không tìm thấy file .app"
+            echo "::error::Không tìm thấy file .app"
             exit 1
           fi
 
           mkdir -p "$RUNNER_TEMP/Payload"
-
           cp -R "$APP" "$RUNNER_TEMP/Payload/"
 
           mkdir -p output
 
-          ditto -c -k --sequesterRsrc --keepParent \
-            "$RUNNER_TEMP/Payload" \
-            "output/AndroidBoxManager-unsigned.ipa"
+          (
+            cd "$RUNNER_TEMP"
+            ditto -c -k --sequesterRsrc --keepParent \
+              Payload \
+              "$GITHUB_WORKSPACE/output/AndroidBoxManager-unsigned.ipa"
+          )
 
           shasum -a 256 output/AndroidBoxManager-unsigned.ipa
 
