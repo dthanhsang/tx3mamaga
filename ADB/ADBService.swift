@@ -208,7 +208,7 @@ final class ADBService: ObservableObject {
         echo MODEL=$(getprop ro.product.model 2>/dev/null);
         echo AND=$(getprop ro.build.version.release 2>/dev/null);
         echo TEMP=$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null || echo "");
-        echo MEM=$(grep -E "MemTotal|MemAvailable|MemFree" /proc/meminfo 2>/dev/null | tr '\n' ';');
+        echo MEM=$(grep -E "MemTotal|MemAvailable|MemFree" /proc/meminfo 2>/dev/null | tr '\\n' ';');
         echo DISK=$(df -h /data 2>/dev/null | tail -n 1);
         echo UP=$(uptime 2>/dev/null | sed 's/.*up //; s/,.*//')
         """
@@ -221,8 +221,7 @@ final class ADBService: ObservableObject {
                 client = fresh
                 activeClient = fresh
             }
-            let out = try await activeClient.executeShell(probe.replacingOccurrences(of: "
-", with: " "), timeout: 10)
+            let out = try await activeClient.executeShell(probe.replacingOccurrences(of: "\n", with: " "), timeout: 10)
             var info = BoxHealthInfo()
             for line in out.components(separatedBy: .newlines) {
                 let t = line.trimmingCharacters(in: .whitespacesAndNewlines)
