@@ -15,9 +15,16 @@ enum ExportDateRange: String, CaseIterable, Identifiable {
 final class BoxStore: ObservableObject {
     @Published private(set) var boxes: [AndroidBox] = []
     @Published private(set) var macros: [ADBMacro] = []
+    @Published private(set) var installations: [BoxInstallation] = []
 
     private let boxesKey = "adbbox.saved-boxes.v1"
     private let macrosKey = "adbbox.saved-macros.v1"
+    private let installationsKey = "adbbox.saved-installations.v1"
+
+    private var localMirrorURL: URL? {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("adbbox-local-store.json")
+    }
 
     var completedCount: Int { boxes.filter(\.isCompleted).count }
     var locatedCount: Int { boxes.filter(\.hasLocation).count }
@@ -33,6 +40,11 @@ final class BoxStore: ObservableObject {
     ]
 
     init() {
+        loadAll()
+    }
+
+    private func loadAll() {
+        // Ưu tiên nạp từ UserDefaults; nếu trống sẽ phục hồi từ bản sao lưu nội bộ trong Documents
         if let data = UserDefaults.standard.data(forKey: boxesKey),
            let decoded = try? JSONDecoder().decode([AndroidBox].self, from: data) {
             boxes = decoded
@@ -44,18 +56,88 @@ final class BoxStore: ObservableObject {
         } else {
             macros = Self.defaultMacros
         }
+        if let iData = UserDefaults.standard.data(forKey: installationsKey),
+           let decodedInst = try? JSONDecoder().decode([BoxInstallation].self, from: iData) {
+            installations = decodedInst
+        }
+
+        // Khôi phục dự phòng từ file nội bộ trong Documents nếu UserDefaults bị trống
+        if let url = localMirrorURL,
+           let data = try? Data(contentsOf: url),
+           let mirror = try? JSONDecoder().decode(BoxBackupPayload.self, from: data) {
+            if boxes.isEmpty && !mirror.boxes.isEmpty {
+                boxes = mirror.boxes
+                persistBoxesToDefaults()
+            }
+            if installations.isEmpty, let inst = mirror.installations, !inst.isEmpty {
+                installations = inst
+                persistInstallationsToDefaults()
+            }
+            if macros.isEmpty, let m = mirror.macros, !m.isEmpty {
+                macros = m
+                persistMacrosToDefaults()
+            }
+        }
+    }
+
+    // MARK: - Matching helpers (ưu tiên MAC để không bị mất Box cũ khi đổi mạng Wi-Fi!)
+
+    private static func normalizedMAC(_ mac: String?) -> String? {
+        guard let mac else { return nil }
+        let trimmed = mac.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private func findBoxIndex(matching box: AndroidBox) -> Int? {
+        if let idx = boxes.firstIndex(where: { $0.id == box.id }) {
+            return idx
+        }
+        if let mac = Self.normalizedMAC(box.macAddress),
+           let idx = boxes.firstIndex(where: { Self.normalizedMAC($0.macAddress) == mac }) {
+            return idx
+        }
+        // Chỉ khớp theo IP:Port nếu không xung đột MAC với Box cũ (tránh đè Box khi sang mạng khác)
+        let incomingMAC = Self.normalizedMAC(box.macAddress)
+        return boxes.firstIndex { existing in
+            guard existing.host == box.host && existing.port == box.port else { return false }
+            let existingMAC = Self.normalizedMAC(existing.macAddress)
+            if let existingMAC, let incomingMAC, existingMAC != incomingMAC {
+                return false
+            }
+            return true
+        }
     }
 
     // MARK: - Boxes CRUD
 
-    func upsert(_ box: AndroidBox) {
-        if let index = boxes.firstIndex(where: { $0.host == box.host && $0.port == box.port }) {
+    @discardableResult
+    func upsert(_ box: AndroidBox) -> AndroidBox {
+        let normalizedIncomingMAC = Self.normalizedMAC(box.macAddress)
+        if let index = findBoxIndex(matching: box) {
             var updated = boxes[index]
-            updated.nickname = box.nickname
+            updated.host = box.host
+            updated.port = box.port
             updated.lastSeen = .now
-            if let mac = box.macAddress, !mac.isEmpty {
+
+            if let mac = normalizedIncomingMAC {
                 updated.macAddress = mac
             }
+
+            // TUYỆT ĐỐI giữ nguyên tên người dùng đã chỉnh sửa!
+            if box.isCustomName {
+                let trimmed = box.nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    updated.nickname = trimmed
+                    updated.isCustomName = true
+                }
+            } else if !updated.isCustomName {
+                if let mac = Self.normalizedMAC(updated.macAddress) {
+                    updated.nickname = mac
+                } else {
+                    updated.nickname = box.host
+                }
+            }
+
             if let lat = box.latitude, let lon = box.longitude {
                 updated.latitude = lat
                 updated.longitude = lon
@@ -67,22 +149,91 @@ final class BoxStore: ObservableObject {
                 updated.note = note
             }
             boxes[index] = updated
+            persistBoxes()
+            return updated
         } else {
-            boxes.insert(box, at: 0)
+            var fresh = box
+            fresh.macAddress = normalizedIncomingMAC
+            if !fresh.isCustomName {
+                fresh.nickname = normalizedIncomingMAC ?? fresh.host
+            }
+            boxes.insert(fresh, at: 0)
+            persistBoxes()
+            return fresh
+        }
+    }
+
+    /// Cập nhật địa chỉ MAC sau khi kết nối ADB. Nếu đã có Box cũ mang cùng MAC (ở mạng cũ)
+    /// thì gộp thông tin IP/GPS/thời gian vào Box đó và giữ nguyên tên/trạng thái đã lưu!
+    func updateMAC(for box: AndroidBox, mac: String) {
+        guard let trimmed = Self.normalizedMAC(mac) else { return }
+
+        // Kiểm tra xem đã có Box nào khác trong máy mang cùng MAC này chưa (đổi mạng/đổi IP)
+        if let existingMACIdx = boxes.firstIndex(where: { Self.normalizedMAC($0.macAddress) == trimmed }) {
+            let tempIdx = boxes.firstIndex(where: { $0.id == box.id })
+            if let tempIdx, tempIdx != existingMACIdx {
+                let tempBox = boxes[tempIdx]
+                var merged = boxes[existingMACIdx]
+                merged.host = tempBox.host
+                merged.port = tempBox.port
+                merged.lastSeen = .now
+                merged.macAddress = trimmed
+                if !merged.isCustomName {
+                    merged.nickname = trimmed
+                }
+                if let lat = tempBox.latitude, let lon = tempBox.longitude {
+                    merged.latitude = lat
+                    merged.longitude = lon
+                    if let addr = tempBox.locationName, !addr.isEmpty {
+                        merged.locationName = addr
+                    }
+                }
+                if tempBox.isCompleted && !merged.isCompleted {
+                    merged.isCompleted = true
+                    merged.completedAt = tempBox.completedAt ?? .now
+                }
+                boxes[existingMACIdx] = merged
+                // Chỉ xóa bản tạm nếu bản tạm chưa từng có MAC khác và chưa có tên tuỳ chỉnh riêng
+                if boxes[tempIdx].macAddress == nil && !boxes[tempIdx].isCustomName {
+                    boxes.remove(at: tempIdx)
+                }
+                persistBoxes()
+                return
+            } else {
+                boxes[existingMACIdx].macAddress = trimmed
+                if !boxes[existingMACIdx].isCustomName {
+                    boxes[existingMACIdx].nickname = trimmed
+                }
+                persistBoxes()
+                return
+            }
+        }
+
+        // Chưa có Box nào mang MAC này -> cập nhật cho Box hiện tại
+        guard let index = findBoxIndex(matching: box) else { return }
+        // Nếu Box ở index đang mang một MAC KHÁC -> tạo bản ghi mới để KHÔNG ghi đè Box của mạng cũ!
+        if let currentMAC = Self.normalizedMAC(boxes[index].macAddress), currentMAC != trimmed {
+            var newBox = box
+            newBox.id = UUID()
+            newBox.macAddress = trimmed
+            if !newBox.isCustomName {
+                newBox.nickname = trimmed
+            }
+            newBox.lastSeen = .now
+            boxes.insert(newBox, at: 0)
+            persistBoxes()
+            return
+        }
+
+        boxes[index].macAddress = trimmed
+        if !boxes[index].isCustomName {
+            boxes[index].nickname = trimmed
         }
         persistBoxes()
     }
 
-    func updateMAC(for box: AndroidBox, mac: String) {
-        let trimmed = mac.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        guard !trimmed.isEmpty else { return }
-        guard let index = boxes.firstIndex(where: { $0.id == box.id || ($0.host == box.host && $0.port == box.port) }) else { return }
-        boxes[index].macAddress = trimmed
-        persistBoxes()
-    }
-
     func updateLocation(for box: AndroidBox, latitude: Double, longitude: Double, address: String?) {
-        guard let index = boxes.firstIndex(where: { $0.id == box.id || ($0.host == box.host && $0.port == box.port) }) else { return }
+        guard let index = findBoxIndex(matching: box) else { return }
         boxes[index].latitude = latitude
         boxes[index].longitude = longitude
         if let address, !address.isEmpty {
@@ -92,7 +243,7 @@ final class BoxStore: ObservableObject {
     }
 
     func markCompleted(_ box: AndroidBox, note: String? = nil) {
-        guard let index = boxes.firstIndex(where: { $0.id == box.id || ($0.host == box.host && $0.port == box.port) }) else { return }
+        guard let index = findBoxIndex(matching: box) else { return }
         boxes[index].isCompleted = true
         boxes[index].completedAt = .now
         if let note, !note.isEmpty {
@@ -102,7 +253,7 @@ final class BoxStore: ObservableObject {
     }
 
     func toggleCompleted(_ box: AndroidBox) {
-        guard let index = boxes.firstIndex(where: { $0.id == box.id }) else { return }
+        guard let index = findBoxIndex(matching: box) else { return }
         let newValue = !boxes[index].isCompleted
         boxes[index].isCompleted = newValue
         boxes[index].completedAt = newValue ? .now : nil
@@ -110,17 +261,18 @@ final class BoxStore: ObservableObject {
     }
 
     func updateNote(_ box: AndroidBox, note: String) {
-        guard let index = boxes.firstIndex(where: { $0.id == box.id }) else { return }
+        guard let index = findBoxIndex(matching: box) else { return }
         let trimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)
         boxes[index].note = trimmed.isEmpty ? nil : trimmed
         persistBoxes()
     }
 
     func rename(_ box: AndroidBox, to name: String) {
-        guard let index = boxes.firstIndex(where: { $0.id == box.id }) else { return }
+        guard let index = findBoxIndex(matching: box) else { return }
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         boxes[index].nickname = trimmed
+        boxes[index].isCustomName = true
         persistBoxes()
     }
 
@@ -144,6 +296,42 @@ final class BoxStore: ObservableObject {
         persistMacros()
     }
 
+    // MARK: - Installations CRUD (Lắp đặt Box)
+
+    func addInstallation(_ item: BoxInstallation) {
+        var clean = item
+        clean.macAddress = clean.macAddress.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        clean.address = clean.address.trimmingCharacters(in: .whitespacesAndNewlines)
+        clean.room = clean.room?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.room?.isEmpty == true { clean.room = nil }
+        clean.email = clean.email?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.email?.isEmpty == true { clean.email = nil }
+        clean.note = clean.note?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.note?.isEmpty == true { clean.note = nil }
+        installations.insert(clean, at: 0)
+        persistInstallations()
+    }
+
+    func updateInstallation(_ item: BoxInstallation) {
+        guard let idx = installations.firstIndex(where: { $0.id == item.id }) else { return }
+        var clean = item
+        clean.macAddress = clean.macAddress.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        clean.address = clean.address.trimmingCharacters(in: .whitespacesAndNewlines)
+        clean.room = clean.room?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.room?.isEmpty == true { clean.room = nil }
+        clean.email = clean.email?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.email?.isEmpty == true { clean.email = nil }
+        clean.note = clean.note?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.note?.isEmpty == true { clean.note = nil }
+        installations[idx] = clean
+        persistInstallations()
+    }
+
+    func removeInstallation(_ item: BoxInstallation) {
+        installations.removeAll { $0.id == item.id }
+        persistInstallations()
+    }
+
     // MARK: - Date Filtering
 
     func boxes(in range: ExportDateRange) -> [AndroidBox] {
@@ -163,13 +351,30 @@ final class BoxStore: ObservableObject {
         }
     }
 
+    func installations(in range: ExportDateRange) -> [BoxInstallation] {
+        let now = Date()
+        let cal = Calendar.current
+        switch range {
+        case .all:
+            return installations
+        case .today:
+            return installations.filter { cal.isDateInToday($0.installedAt) }
+        case .last7Days:
+            guard let cutoff = cal.date(byAdding: .day, value: -7, to: now) else { return installations }
+            return installations.filter { $0.installedAt >= cutoff }
+        case .last30Days:
+            guard let cutoff = cal.date(byAdding: .day, value: -30, to: now) else { return installations }
+            return installations.filter { $0.installedAt >= cutoff }
+        }
+    }
+
     // MARK: - Backup & Restore (JSON)
 
     func exportBackupData() throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
-        let payload = BoxBackupPayload(boxes: boxes, macros: macros)
+        let payload = BoxBackupPayload(boxes: boxes, macros: macros, installations: installations)
         return try encoder.encode(payload)
     }
 
@@ -180,10 +385,12 @@ final class BoxStore: ObservableObject {
 
         let importedBoxes: [AndroidBox]
         var importedMacros: [ADBMacro]?
+        var importedInstallations: [BoxInstallation]?
 
         if let payload = try? decoder.decode(BoxBackupPayload.self, from: data) {
             importedBoxes = payload.boxes
             importedMacros = payload.macros
+            importedInstallations = payload.installations
         } else if let plain = try? decoder.decode([AndroidBox].self, from: data) {
             importedBoxes = plain
         } else {
@@ -191,6 +398,7 @@ final class BoxStore: ObservableObject {
             if let payload = try? fallbackDecoder.decode(BoxBackupPayload.self, from: data) {
                 importedBoxes = payload.boxes
                 importedMacros = payload.macros
+                importedInstallations = payload.installations
             } else {
                 importedBoxes = try fallbackDecoder.decode([AndroidBox].self, from: data)
             }
@@ -202,9 +410,13 @@ final class BoxStore: ObservableObject {
                 macros = importedMacros
                 persistMacros()
             }
+            if let importedInstallations {
+                installations = importedInstallations
+                persistInstallations()
+            }
         } else {
             for item in importedBoxes {
-                if let idx = boxes.firstIndex(where: { $0.host == item.host && $0.port == item.port }) {
+                if let idx = findBoxIndex(matching: item) {
                     boxes[idx] = item
                 } else {
                     boxes.append(item)
@@ -216,12 +428,18 @@ final class BoxStore: ObservableObject {
                 }
                 persistMacros()
             }
+            if let importedInstallations {
+                for inst in importedInstallations where !installations.contains(where: { $0.id == inst.id }) {
+                    installations.append(inst)
+                }
+                persistInstallations()
+            }
         }
         persistBoxes()
         return importedBoxes.count
     }
 
-    // MARK: - Export Excel (.csv UTF-8 BOM — mở trực tiếp bằng Excel tiếng Việt có dấu)
+    // MARK: - Export Excel ADB (.csv UTF-8 BOM)
 
     func exportExcelCSVData(range: ExportDateRange = .all) -> Data {
         let formatter = DateFormatter()
@@ -229,7 +447,7 @@ final class BoxStore: ObservableObject {
         let list = boxes(in: range)
 
         var lines: [String] = [
-            "STT,Tên gợi nhớ,IP,Cổng,Địa chỉ MAC,Trạng thái,Ghi chú,Thời gian hoàn tất,Địa chỉ vị trí,Vĩ độ,Kinh độ,Link Google Maps"
+            "STT,Tên hiển thị,IP,Cổng,Địa chỉ MAC,Trạng thái,Ghi chú,Thời gian hoàn tất,Địa chỉ vị trí,Vĩ độ,Kinh độ,Link Google Maps"
         ]
 
         for (index, box) in list.enumerated() {
@@ -241,7 +459,7 @@ final class BoxStore: ObservableObject {
 
             let row: [String] = [
                 String(index + 1),
-                box.nickname,
+                box.displayTitle,
                 box.host,
                 String(box.port),
                 box.macAddress ?? "",
@@ -262,6 +480,44 @@ final class BoxStore: ObservableObject {
         return Data(content.utf8)
     }
 
+    // MARK: - Export Excel Lắp đặt Box (.csv UTF-8 BOM — tách riêng với báo cáo ADB)
+
+    func exportInstallationsExcelCSVData(range: ExportDateRange = .all) -> Data {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "dd/MM/yyyy HH:mm"
+        let list = installations(in: range)
+
+        var lines: [String] = [
+            "STT,Địa chỉ lắp đặt,Phòng,Địa chỉ MAC,Dịch vụ chạy,Email,Ghi chú,Thời gian lắp đặt,Vĩ độ,Kinh độ,Link Google Maps"
+        ]
+
+        for (index, item) in list.enumerated() {
+            let latStr = item.latitude.map { String(format: "%.6f", $0) } ?? ""
+            let lonStr = item.longitude.map { String(format: "%.6f", $0) } ?? ""
+            let mapStr = item.mapsURL?.absoluteString ?? ""
+
+            let row: [String] = [
+                String(index + 1),
+                item.address,
+                item.room ?? "",
+                item.macAddress,
+                item.service.rawValue,
+                item.email ?? "",
+                item.note ?? "",
+                formatter.string(from: item.installedAt),
+                latStr,
+                lonStr,
+                mapStr
+            ].map(Self.csvEscape)
+
+            lines.append(row.joined(separator: ","))
+        }
+
+        let bom = "\u{FEFF}"
+        let content = bom + lines.joined(separator: "\r\n")
+        return Data(content.utf8)
+    }
+
     private static func csvEscape(_ value: String) -> String {
         if value.contains(",") || value.contains("\"") || value.contains("\n") || value.contains("\r") {
             return "\"" + value.replacingOccurrences(of: "\"", with: "\"\"") + "\""
@@ -269,13 +525,44 @@ final class BoxStore: ObservableObject {
         return value
     }
 
+    private func persistBoxesToDefaults() {
+        if let data = try? JSONEncoder().encode(boxes) {
+            UserDefaults.standard.set(data, forKey: boxesKey)
+        }
+    }
+
+    private func persistMacrosToDefaults() {
+        if let data = try? JSONEncoder().encode(macros) {
+            UserDefaults.standard.set(data, forKey: macrosKey)
+        }
+    }
+
+    private func persistInstallationsToDefaults() {
+        if let data = try? JSONEncoder().encode(installations) {
+            UserDefaults.standard.set(data, forKey: installationsKey)
+        }
+    }
+
+    private func persistLocalMirror() {
+        guard let url = localMirrorURL else { return }
+        let payload = BoxBackupPayload(boxes: boxes, macros: macros, installations: installations)
+        if let data = try? JSONEncoder().encode(payload) {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
     private func persistBoxes() {
-        guard let data = try? JSONEncoder().encode(boxes) else { return }
-        UserDefaults.standard.set(data, forKey: boxesKey)
+        persistBoxesToDefaults()
+        persistLocalMirror()
     }
 
     private func persistMacros() {
-        guard let data = try? JSONEncoder().encode(macros) else { return }
-        UserDefaults.standard.set(data, forKey: macrosKey)
+        persistMacrosToDefaults()
+        persistLocalMirror()
+    }
+
+    private func persistInstallations() {
+        persistInstallationsToDefaults()
+        persistLocalMirror()
     }
 }

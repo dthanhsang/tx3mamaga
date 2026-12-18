@@ -3,6 +3,7 @@ import Foundation
 struct AndroidBox: Identifiable, Codable, Hashable {
     var id: UUID = UUID()
     var nickname: String
+    var isCustomName: Bool = false
     var host: String
     var port: UInt16 = 5555
     var lastSeen: Date = .now
@@ -17,6 +18,19 @@ struct AndroidBox: Identifiable, Codable, Hashable {
     var note: String?
 
     var address: String { "\(host):\(port)" }
+
+    /// Tên hiển thị ưu tiên: tên người dùng tự sửa -> địa chỉ MAC -> IP
+    var displayTitle: String {
+        if isCustomName {
+            let trimmed = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        if let mac = macAddress?.trimmingCharacters(in: .whitespacesAndNewlines), !mac.isEmpty {
+            return mac.uppercased()
+        }
+        let trimmed = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? host : trimmed
+    }
 
     var hasLocation: Bool {
         latitude != nil && longitude != nil
@@ -33,7 +47,7 @@ struct AndroidBox: Identifiable, Codable, Hashable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, nickname, host, port, lastSeen
+        case id, nickname, isCustomName, host, port, lastSeen
         case macAddress, latitude, longitude, locationName
         case isCompleted, completedAt, note
     }
@@ -41,6 +55,7 @@ struct AndroidBox: Identifiable, Codable, Hashable {
     init(
         id: UUID = UUID(),
         nickname: String,
+        isCustomName: Bool = false,
         host: String,
         port: UInt16 = 5555,
         lastSeen: Date = .now,
@@ -54,6 +69,7 @@ struct AndroidBox: Identifiable, Codable, Hashable {
     ) {
         self.id = id
         self.nickname = nickname
+        self.isCustomName = isCustomName
         self.host = host
         self.port = port
         self.lastSeen = lastSeen
@@ -80,6 +96,43 @@ struct AndroidBox: Identifiable, Codable, Hashable {
         isCompleted = try c.decodeIfPresent(Bool.self, forKey: .isCompleted) ?? false
         completedAt = try c.decodeIfPresent(Date.self, forKey: .completedAt)
         note = try c.decodeIfPresent(String.self, forKey: .note)
+        if let explicitCustom = try c.decodeIfPresent(Bool.self, forKey: .isCustomName) {
+            isCustomName = explicitCustom
+        } else {
+            let autoIP = "Box \(host)"
+            isCustomName = (nickname != host && nickname != autoIP && nickname != macAddress)
+        }
+    }
+}
+
+enum BoxServiceType: String, CaseIterable, Identifiable, Codable {
+    case international = "Truyền hình quốc tế"
+    case japanese = "Truyền hình nhật"
+    case newhome = "Newhome"
+    case sakura = "Sakura"
+
+    var id: String { rawValue }
+}
+
+struct BoxInstallation: Identifiable, Codable, Hashable {
+    var id: UUID = UUID()
+    var address: String
+    var macAddress: String
+    var service: BoxServiceType
+    var room: String?
+    var email: String?
+    var note: String?
+    var latitude: Double?
+    var longitude: Double?
+    var installedAt: Date = .now
+
+    var hasLocation: Bool {
+        latitude != nil && longitude != nil
+    }
+
+    var mapsURL: URL? {
+        guard let latitude, let longitude else { return nil }
+        return URL(string: "https://maps.google.com/?q=\(latitude),\(longitude)")
     }
 }
 
@@ -91,10 +144,11 @@ struct ADBMacro: Identifiable, Codable, Hashable {
 
 struct BoxBackupPayload: Codable {
     var app: String = "ADB BOX"
-    var version: Int = 2
+    var version: Int = 3
     var exportedAt: Date = .now
     var boxes: [AndroidBox]
     var macros: [ADBMacro]?
+    var installations: [BoxInstallation]?
 }
 
 struct CommandEntry: Identifiable {

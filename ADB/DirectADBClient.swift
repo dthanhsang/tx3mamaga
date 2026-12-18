@@ -181,6 +181,75 @@ final class DirectADBClient {
         return String(data: output, encoding: .utf8) ?? String(decoding: output, as: UTF8.self)
     }
 
+    /// Mở luồng shell liên tục (dùng để stream video H.264 trực tiếp từ screenrecord mà không chặn lệnh khác)
+    func streamShell(
+        _ command: String,
+        shouldStop: @escaping () -> Bool,
+        onChunk: @escaping (Data) -> Void
+    ) async throws {
+        guard isConnected, connection != nil else {
+            throw Self.makeError("not connected")
+        }
+
+        let localId = nextLocalId
+        nextLocalId &+= 1
+        if nextLocalId == 0 { nextLocalId = 1 }
+
+        let destination = "shell:\(command)\0"
+        try await sendPacket(
+            command: Self.cmdOPEN,
+            arg0: localId,
+            arg1: 0,
+            payload: Data(destination.utf8)
+        )
+
+        var remoteId: UInt32 = 0
+        while isConnected && !shouldStop() {
+            let pkt = try await readPacket(timeout: 8)
+            switch pkt.command {
+            case Self.cmdOKAY:
+                if pkt.arg1 == localId {
+                    remoteId = pkt.arg0
+                }
+            case Self.cmdWRTE:
+                if pkt.arg1 == localId {
+                    if remoteId == 0 { remoteId = pkt.arg0 }
+                    if !pkt.payload.isEmpty {
+                        onChunk(pkt.payload)
+                    }
+                    try await sendPacket(
+                        command: Self.cmdOKAY,
+                        arg0: localId,
+                        arg1: remoteId,
+                        payload: Data()
+                    )
+                }
+            case Self.cmdCLSE:
+                if pkt.arg1 == localId || (remoteId != 0 && pkt.arg0 == remoteId) {
+                    let closeRemote = remoteId != 0 ? remoteId : pkt.arg0
+                    try? await sendPacket(
+                        command: Self.cmdCLSE,
+                        arg0: localId,
+                        arg1: closeRemote,
+                        payload: Data()
+                    )
+                    return
+                }
+            default:
+                continue
+            }
+        }
+
+        if remoteId != 0 {
+            try? await sendPacket(
+                command: Self.cmdCLSE,
+                arg0: localId,
+                arg1: remoteId,
+                payload: Data()
+            )
+        }
+    }
+
     func close() {
         isConnected = false
         connection?.cancel()
