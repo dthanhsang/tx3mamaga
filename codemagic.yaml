@@ -41,6 +41,10 @@ workflows:
           APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/${XCODE_SCHEME}.app"
           test -d "$APP_PATH"
           mkdir -p build/ipa/Payload
+          echo "Đang tải scrcpy-server v5.1 chính chủ (717 KB)..."
+          curl -fsSL "https://github.com/Genymobile/scrcpy/releases/download/v5.1/scrcpy-server-v5.1" -o /tmp/scrcpy-server.jar
+          echo "7adb82c9634e015df3b34d7eef44a2a0fde4cd2a5d302a886e438e47f15c1739  /tmp/scrcpy-server.jar" | shasum -a 256 -c -
+          cp /tmp/scrcpy-server.jar "$APP_PATH/scrcpy-server.jar"
           cp -R "$APP_PATH" build/ipa/Payload/
           (cd build/ipa && zip -qry ADB-BOX-unsigned.ipa Payload)
           ls -lh build/ipa/ADB-BOX-unsigned.ipa

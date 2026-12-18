@@ -385,6 +385,15 @@ struct ContentView: View {
 
     // MARK: - Helpers
 
+    private func openRemote(_ box: AndroidBox) {
+        Task {
+            if adb.connectedBox != nil {
+                await adb.disconnect(silent: true)
+            }
+            activeRemoteBox = box
+        }
+    }
+
     private func hideKeyboard() {
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
     }
@@ -950,7 +959,7 @@ struct ContentView: View {
                 }
 
                 Button {
-                    activeRemoteBox = box
+                    openRemote(box)
                 } label: {
                     Image(systemName: "display")
                         .font(.system(size: 12, weight: .bold))
@@ -1757,7 +1766,7 @@ struct ContentView: View {
                     .font(.system(size: 15, weight: .bold))
                     .foregroundColor(FBTheme.textPrimary)
                 Button {
-                    activeRemoteBox = connected
+                    openRemote(connected)
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "play.rectangle.fill")
@@ -1805,7 +1814,7 @@ struct ContentView: View {
                         }
                         Spacer()
                         Button {
-                            activeRemoteBox = box
+                            openRemote(box)
                         } label: {
                             HStack(spacing: 4) {
                                 Image(systemName: "display")

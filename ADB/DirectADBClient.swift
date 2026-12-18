@@ -3,7 +3,10 @@ import Network
 import Security
 
 /// Client TCP ADB thuần Swift nói trực tiếp giao thức dây chính thức của Google (CNXN/AUTH/OPEN/OKAY/WRTE/CLSE).
-/// Gửi nguyên văn "shell:<command>\0" giống hệt adb.exe trên Windows — không qua lớp bọc args của thư viện ngoài.
+/// Hỗ trợ đa luồng (multiplex) trên **1 kết nối TCP duy nhất** để Android 7.1 (Amlogic TX3mini...) không bị treo/timeout:
+/// - Chạy lệnh `shell:<command>` nguyên văn
+/// - Đẩy file qua `sync:` (dùng đẩy `scrcpy-server.jar`)
+/// - Mở socket `localabstract:scrcpy` nhận luồng H.264 gốc từ scrcpy
 final class DirectADBClient {
     private static let cmdCNXN: UInt32 = 0x4E584E43 // "CNXN"
     private static let cmdAUTH: UInt32 = 0x48545541 // "AUTH"
@@ -30,14 +33,37 @@ final class DirectADBClient {
         let payload: Data
     }
 
+    private final class StreamState {
+        let localId: UInt32
+        var remoteId: UInt32 = 0
+        var openContinuation: CheckedContinuation<UInt32, Error>?
+        var writeAckContinuation: CheckedContinuation<Void, Error>?
+        var onData: ((Data) -> Void)?
+        var onClose: (() -> Void)?
+        var closed = false
+
+        init(localId: UInt32) {
+            self.localId = localId
+        }
+    }
+
     private let host: String
     private let port: UInt16
     private let privateKey: SecKey
     private let publicKey: SecKey
     private let queue = DispatchQueue(label: "adbbox.direct.adb")
     private var connection: NWConnection?
+    private let stateLock = NSLock()
     private var nextLocalId: UInt32 = 1
-    private(set) var isConnected = false
+    private var streams: [UInt32: StreamState] = [:]
+    private var readerTask: Task<Void, Never>?
+    private var _isConnected = false
+
+    var isConnected: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _isConnected
+    }
 
     init(host: String, port: UInt16, privateKey: SecKey, publicKey: SecKey) {
         self.host = host
@@ -46,7 +72,7 @@ final class DirectADBClient {
         self.publicKey = publicKey
     }
 
-    // MARK: - Public API
+    // MARK: - Connection
 
     func connect(timeout: TimeInterval = 45) async throws {
         guard let nwPort = NWEndpoint.Port(rawValue: port) else {
@@ -57,7 +83,6 @@ final class DirectADBClient {
         connection = conn
         try await waitReady(conn, timeout: min(timeout, 12))
 
-        // Gửi CNXN
         try await sendPacket(
             command: Self.cmdCNXN,
             arg0: Self.adbVersion,
@@ -75,7 +100,10 @@ final class DirectADBClient {
 
             switch pkt.command {
             case Self.cmdCNXN:
-                isConnected = true
+                stateLock.lock()
+                _isConnected = true
+                stateLock.unlock()
+                startReaderLoop()
                 return
 
             case Self.cmdAUTH where pkt.arg0 == Self.authToken:
@@ -110,150 +138,321 @@ final class DirectADBClient {
         throw Self.makeError("timeout waiting for CNXN from \(host):\(port)")
     }
 
-    func executeShell(_ command: String, timeout: TimeInterval = 20) async throws -> String {
-        guard isConnected, connection != nil else {
-            throw Self.makeError("not connected")
-        }
-
-        let localId = nextLocalId
-        nextLocalId &+= 1
-        if nextLocalId == 0 { nextLocalId = 1 }
-
-        // Gửi nguyên văn "shell:<command>\0" — y hệt adb.exe trên Windows!
-        let destination = "shell:\(command)\0"
-        try await sendPacket(
-            command: Self.cmdOPEN,
-            arg0: localId,
-            arg1: 0,
-            payload: Data(destination.utf8)
-        )
-
-        var remoteId: UInt32 = 0
-        var output = Data()
-        let deadline = Date().addingTimeInterval(timeout)
-
-        while Date() < deadline {
-            let remaining = max(0.5, deadline.timeIntervalSinceNow)
-            let pkt: Packet
-            do {
-                pkt = try await readPacket(timeout: remaining)
-            } catch {
-                if !output.isEmpty { break }
-                throw error
-            }
-
-            switch pkt.command {
-            case Self.cmdOKAY:
-                if pkt.arg1 == localId {
-                    remoteId = pkt.arg0
+    private func startReaderLoop() {
+        readerTask?.cancel()
+        readerTask = Task { [weak self] in
+            while let self, self.isConnected {
+                do {
+                    let pkt = try await self.readPacket(timeout: 600)
+                    await self.handleIncomingPacket(pkt)
+                } catch {
+                    self.closeAllStreams(error: error)
+                    break
                 }
-
-            case Self.cmdWRTE:
-                if pkt.arg1 == localId {
-                    if remoteId == 0 { remoteId = pkt.arg0 }
-                    output.append(pkt.payload)
-                    // Bắt buộc trả OKAY sau mỗi gói WRTE để adbd gửi tiếp dữ liệu
-                    try await sendPacket(
-                        command: Self.cmdOKAY,
-                        arg0: localId,
-                        arg1: remoteId,
-                        payload: Data()
-                    )
-                }
-
-            case Self.cmdCLSE:
-                if pkt.arg1 == localId || (remoteId != 0 && pkt.arg0 == remoteId) {
-                    let closeRemote = remoteId != 0 ? remoteId : pkt.arg0
-                    try? await sendPacket(
-                        command: Self.cmdCLSE,
-                        arg0: localId,
-                        arg1: closeRemote,
-                        payload: Data()
-                    )
-                    return String(data: output, encoding: .utf8) ?? String(decoding: output, as: UTF8.self)
-                }
-
-            default:
-                continue
             }
         }
-
-        return String(data: output, encoding: .utf8) ?? String(decoding: output, as: UTF8.self)
     }
 
-    /// Mở luồng nhị phân trực tiếp (mặc định dùng "exec:" giống adb exec-out để KHÔNG bị PTY chèn \r\n làm hỏng video H.264)
-    func streamShell(
-        _ command: String,
-        useExec: Bool = true,
-        shouldStop: @escaping () -> Bool,
-        onChunk: @escaping (Data) -> Void
-    ) async throws {
-        guard isConnected, connection != nil else {
-            throw Self.makeError("not connected")
-        }
+    private func handleIncomingPacket(_ pkt: Packet) async {
+        let localId = pkt.arg1
+        stateLock.lock()
+        let stream = streams[localId]
+        stateLock.unlock()
 
-        let localId = nextLocalId
-        nextLocalId &+= 1
-        if nextLocalId == 0 { nextLocalId = 1 }
+        guard let stream else { return }
 
-        let prefix = useExec ? "exec:" : "shell:"
-        let destination = "\(prefix)\(command)\0"
-        try await sendPacket(
-            command: Self.cmdOPEN,
-            arg0: localId,
-            arg1: 0,
-            payload: Data(destination.utf8)
-        )
-
-        var remoteId: UInt32 = 0
-        while isConnected && !shouldStop() {
-            let pkt = try await readPacket(timeout: 8)
-            switch pkt.command {
-            case Self.cmdOKAY:
-                if pkt.arg1 == localId {
-                    remoteId = pkt.arg0
-                }
-            case Self.cmdWRTE:
-                if pkt.arg1 == localId {
-                    if remoteId == 0 { remoteId = pkt.arg0 }
-                    if !pkt.payload.isEmpty {
-                        onChunk(pkt.payload)
-                    }
-                    try await sendPacket(
-                        command: Self.cmdOKAY,
-                        arg0: localId,
-                        arg1: remoteId,
-                        payload: Data()
-                    )
-                }
-            case Self.cmdCLSE:
-                if pkt.arg1 == localId || (remoteId != 0 && pkt.arg0 == remoteId) {
-                    let closeRemote = remoteId != 0 ? remoteId : pkt.arg0
-                    try? await sendPacket(
-                        command: Self.cmdCLSE,
-                        arg0: localId,
-                        arg1: closeRemote,
-                        payload: Data()
-                    )
-                    return
-                }
-            default:
-                continue
+        switch pkt.command {
+        case Self.cmdOKAY:
+            stream.remoteId = pkt.arg0
+            if let cont = stream.openContinuation {
+                stream.openContinuation = nil
+                cont.resume(returning: pkt.arg0)
+            } else if let cont = stream.writeAckContinuation {
+                stream.writeAckContinuation = nil
+                cont.resume()
             }
-        }
 
-        if remoteId != 0 {
+        case Self.cmdWRTE:
+            if stream.remoteId == 0 {
+                stream.remoteId = pkt.arg0
+            }
+            if !pkt.payload.isEmpty {
+                stream.onData?(pkt.payload)
+            }
+            try? await sendPacket(
+                command: Self.cmdOKAY,
+                arg0: stream.localId,
+                arg1: stream.remoteId,
+                payload: Data()
+            )
+
+        case Self.cmdCLSE:
+            let remote = stream.remoteId != 0 ? stream.remoteId : pkt.arg0
+            stateLock.lock()
+            streams.removeValue(forKey: localId)
+            stream.closed = true
+            stateLock.unlock()
+
             try? await sendPacket(
                 command: Self.cmdCLSE,
                 arg0: localId,
-                arg1: remoteId,
+                arg1: remote,
+                payload: Data()
+            )
+
+            if let cont = stream.openContinuation {
+                stream.openContinuation = nil
+                cont.resume(throwing: Self.makeError("stream refused"))
+            }
+            if let cont = stream.writeAckContinuation {
+                stream.writeAckContinuation = nil
+                cont.resume(throwing: Self.makeError("stream closed"))
+            }
+            stream.onClose?()
+
+        default:
+            break
+        }
+    }
+
+    private func closeAllStreams(error: Error) {
+        stateLock.lock()
+        _isConnected = false
+        let all = Array(streams.values)
+        streams.removeAll()
+        stateLock.unlock()
+
+        for s in all {
+            s.closed = true
+            if let cont = s.openContinuation {
+                s.openContinuation = nil
+                cont.resume(throwing: error)
+            }
+            if let cont = s.writeAckContinuation {
+                s.writeAckContinuation = nil
+                cont.resume(throwing: error)
+            }
+            s.onClose?()
+        }
+    }
+
+    private func allocateStream() -> StreamState {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        let id = nextLocalId
+        nextLocalId &+= 1
+        if nextLocalId == 0 { nextLocalId = 1 }
+        let s = StreamState(localId: id)
+        streams[id] = s
+        return s
+    }
+
+    private func openStream(_ destination: String, timeout: TimeInterval = 10) async throws -> StreamState {
+        guard isConnected else {
+            throw Self.makeError("not connected")
+        }
+        let stream = allocateStream()
+        let remoteId: UInt32 = try await withCheckedThrowingContinuation { cont in
+            stream.openContinuation = cont
+            Task {
+                do {
+                    try await self.sendPacket(
+                        command: Self.cmdOPEN,
+                        arg0: stream.localId,
+                        arg1: 0,
+                        payload: Data((destination + "\0").utf8)
+                    )
+                } catch {
+                    self.stateLock.lock()
+                    self.streams.removeValue(forKey: stream.localId)
+                    let pending = stream.openContinuation
+                    stream.openContinuation = nil
+                    self.stateLock.unlock()
+                    pending?.resume(throwing: error)
+                }
+            }
+            queue.asyncAfter(deadline: .now() + timeout) {
+                self.stateLock.lock()
+                let pending = stream.openContinuation
+                stream.openContinuation = nil
+                if pending != nil {
+                    self.streams.removeValue(forKey: stream.localId)
+                }
+                self.stateLock.unlock()
+                pending?.resume(throwing: Self.makeError("timeout opening \(destination)"))
+            }
+        }
+        stream.remoteId = remoteId
+        return stream
+    }
+
+    private func writeStream(_ stream: StreamState, data: Data, timeout: TimeInterval = 15) async throws {
+        guard isConnected, !stream.closed else {
+            throw Self.makeError("stream closed")
+        }
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            stream.writeAckContinuation = cont
+            Task {
+                do {
+                    try await self.sendPacket(
+                        command: Self.cmdWRTE,
+                        arg0: stream.localId,
+                        arg1: stream.remoteId,
+                        payload: data
+                    )
+                } catch {
+                    let pending = stream.writeAckContinuation
+                    stream.writeAckContinuation = nil
+                    pending?.resume(throwing: error)
+                }
+            }
+            queue.asyncAfter(deadline: .now() + timeout) {
+                let pending = stream.writeAckContinuation
+                stream.writeAckContinuation = nil
+                pending?.resume(throwing: Self.makeError("timeout writing stream"))
+            }
+        }
+    }
+
+    private func closeStream(_ stream: StreamState) async {
+        stateLock.lock()
+        let wasPresent = streams.removeValue(forKey: stream.localId) != nil
+        stream.closed = true
+        stateLock.unlock()
+        if wasPresent, stream.remoteId != 0, isConnected {
+            try? await sendPacket(
+                command: Self.cmdCLSE,
+                arg0: stream.localId,
+                arg1: stream.remoteId,
                 payload: Data()
             )
         }
     }
 
+    // MARK: - High-level Shell / Sync / Stream API (tất cả chạy chung 1 kết nối TCP)
+
+    func executeShell(_ command: String, timeout: TimeInterval = 20) async throws -> String {
+        let stream = try await openStream("shell:\(command)", timeout: min(timeout, 10))
+        let lock = NSLock()
+        var output = Data()
+
+        return try await withCheckedThrowingContinuation { cont in
+            var resumed = false
+            func finish(_ text: String) {
+                lock.lock()
+                guard !resumed else { lock.unlock(); return }
+                resumed = true
+                lock.unlock()
+                cont.resume(returning: text)
+            }
+
+            stream.onData = { chunk in
+                lock.lock()
+                output.append(chunk)
+                lock.unlock()
+            }
+            stream.onClose = {
+                lock.lock()
+                let snap = output
+                lock.unlock()
+                let text = String(data: snap, encoding: .utf8) ?? String(decoding: snap, as: UTF8.self)
+                finish(text)
+            }
+
+            queue.asyncAfter(deadline: .now() + timeout) {
+                lock.lock()
+                let snap = output
+                lock.unlock()
+                Task { await self.closeStream(stream) }
+                let text = String(data: snap, encoding: .utf8) ?? String(decoding: snap, as: UTF8.self)
+                finish(text)
+            }
+        }
+    }
+
+    /// Đẩy file nhị phân lên Android Box qua giao thức chuẩn ADB `sync:` (dùng đẩy `scrcpy-server.jar`)
+    func pushFile(data: Data, remotePath: String, mode: UInt32 = 0o100644) async throws {
+        let stream = try await openStream("sync:", timeout: 10)
+        defer { Task { await self.closeStream(stream) } }
+
+        let lock = NSLock()
+        var reply = Data()
+        stream.onData = { chunk in
+            lock.lock()
+            reply.append(chunk)
+            lock.unlock()
+        }
+
+        // Gửi header SEND
+        let pathSpec = "\(remotePath),\(mode)"
+        let pathBytes = Data(pathSpec.utf8)
+        var sendPkt = Data()
+        sendPkt.append(contentsOf: [0x53, 0x45, 0x4E, 0x44]) // "SEND"
+        sendPkt.appendLittleEndian(UInt32(pathBytes.count))
+        sendPkt.append(pathBytes)
+        try await writeStream(stream, data: sendPkt, timeout: 15)
+
+        // Gửi từng khối DATA <= 32 KB
+        let chunkSize = 32 * 1024
+        var offset = 0
+        while offset < data.count {
+            let end = min(offset + chunkSize, data.count)
+            let chunk = data.subdata(in: offset..<end)
+            var dataPkt = Data(capacity: 8 + chunk.count)
+            dataPkt.append(contentsOf: [0x44, 0x41, 0x54, 0x41]) // "DATA"
+            dataPkt.appendLittleEndian(UInt32(chunk.count))
+            dataPkt.append(chunk)
+            try await writeStream(stream, data: dataPkt, timeout: 15)
+            offset = end
+        }
+
+        // Gửi DONE + timestamp
+        var donePkt = Data(capacity: 8)
+        donePkt.append(contentsOf: [0x44, 0x4F, 0x4E, 0x45]) // "DONE"
+        donePkt.appendLittleEndian(UInt32(Date().timeIntervalSince1970))
+        try await writeStream(stream, data: donePkt, timeout: 15)
+
+        // Chờ phản hồi OKAY / FAIL
+        let deadline = Date().addingTimeInterval(10)
+        while Date() < deadline {
+            lock.lock()
+            let current = reply
+            lock.unlock()
+            if current.count >= 8 {
+                let tag = String(data: current.prefix(4), encoding: .ascii) ?? ""
+                if tag == "OKAY" {
+                    return
+                } else if tag == "FAIL" {
+                    let msgLen = Int(current.readUInt32LE(at: 4))
+                    let msg = String(data: current.dropFirst(8).prefix(msgLen), encoding: .utf8) ?? "sync failed"
+                    throw Self.makeError("adb push lỗi: \(msg)")
+                }
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        throw Self.makeError("timeout waiting for adb push OKAY")
+    }
+
+    /// Mở luồng bất kỳ (vd: `shell:CLASSPATH=... app_process ...` hoặc `localabstract:scrcpy`)
+    func openStreamingChannel(
+        destination: String,
+        timeout: TimeInterval = 10,
+        onData: @escaping (Data) -> Void,
+        onClose: (() -> Void)? = nil
+    ) async throws -> () -> Void {
+        let stream = try await openStream(destination, timeout: timeout)
+        stream.onData = onData
+        stream.onClose = onClose
+        return { [weak self] in
+            guard let self else { return }
+            Task { await self.closeStream(stream) }
+        }
+    }
+
     func close() {
-        isConnected = false
+        readerTask?.cancel()
+        readerTask = nil
+        closeAllStreams(error: Self.makeError("Kết nối đã đóng."))
         connection?.cancel()
         connection = nil
     }
@@ -329,6 +528,11 @@ final class DirectADBClient {
         let arg0 = header.readUInt32LE(at: 4)
         let arg1 = header.readUInt32LE(at: 8)
         let length = Int(header.readUInt32LE(at: 12))
+
+        if length > 4 * 1024 * 1024 {
+            throw Self.makeError("Gói ADB vượt giới hạn kích thước (\(length) bytes).")
+        }
+
         let payload = length > 0 ? try await readExact(count: length, timeout: timeout) : Data()
         return Packet(command: command, arg0: arg0, arg1: arg1, payload: payload)
     }
@@ -337,26 +541,23 @@ final class DirectADBClient {
         guard let conn = connection else {
             throw Self.makeError("Kết nối TCP đã đóng.")
         }
+
         var buffer = Data(capacity: count)
         let deadline = Date().addingTimeInterval(timeout)
 
         while buffer.count < count {
-            let need = count - buffer.count
-            let remaining = deadline.timeIntervalSinceNow
-            if remaining <= 0 {
-                throw Self.makeError("timeout reading from \(host):\(port)")
-            }
-
-            let chunk = try await receiveOnce(conn: conn, maxLength: need, timeout: remaining)
+            let needed = count - buffer.count
+            let remaining = max(0.5, deadline.timeIntervalSinceNow)
+            let chunk = try await receiveOnce(conn: conn, minLength: 1, maxLength: needed, timeout: remaining)
             if chunk.isEmpty {
-                throw Self.makeError("Android Box đã đóng kết nối.")
+                throw Self.makeError("Kết nối bị đóng bởi thiết bị từ xa.")
             }
             buffer.append(chunk)
         }
         return buffer
     }
 
-    private func receiveOnce(conn: NWConnection, maxLength: Int, timeout: TimeInterval) async throws -> Data {
+    private func receiveOnce(conn: NWConnection, minLength: Int, maxLength: Int, timeout: TimeInterval) async throws -> Data {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data, Error>) in
             let lock = NSLock()
             var finished = false
@@ -371,11 +572,11 @@ final class DirectADBClient {
                 continuation.resume(with: result)
             }
 
-            conn.receive(minimumIncompleteLength: 1, maximumLength: maxLength) { data, _, isComplete, error in
-                if let data, !data.isEmpty {
-                    finish(.success(data))
-                } else if let error {
+            conn.receive(minimumIncompleteLength: minLength, maximumLength: maxLength) { data, _, isComplete, error in
+                if let error {
                     finish(.failure(error))
+                } else if let data, !data.isEmpty {
+                    finish(.success(data))
                 } else if isComplete {
                     finish(.success(Data()))
                 } else {
@@ -389,164 +590,160 @@ final class DirectADBClient {
         }
     }
 
-    // MARK: - ADB RSA Signing & Android RSAPublicKey Encoding
+    // MARK: - ADB RSA-2048 Auth & Montgomery Math
 
     private func signToken(_ token: Data) throws -> Data {
-        guard token.count == 20 else {
-            throw Self.makeError("AUTH token không hợp lệ (\(token.count) bytes).")
-        }
-        // PKCS#1 v1.5 padding cho SHA-1 DigestInfo (256 bytes cho RSA-2048)
-        let keySize = SecKeyGetBlockSize(privateKey)
-        let paddingLen = keySize - 3 - Self.sha1DigestInfoPrefix.count - token.count
-        guard paddingLen >= 8 else {
-            throw Self.makeError("Kích thước khóa RSA không hợp lệ.")
-        }
-
-        var block = Data(capacity: keySize)
-        block.append(0x00)
-        block.append(0x01)
-        block.append(contentsOf: Array(repeating: 0xFF, count: paddingLen))
-        block.append(0x00)
-        block.append(contentsOf: Self.sha1DigestInfoPrefix)
-        block.append(token)
+        var digestInfo = Data(Self.sha1DigestInfoPrefix)
+        digestInfo.append(token)
 
         var error: Unmanaged<CFError>?
-        guard let signed = SecKeyCreateSignature(privateKey, .rsaSignatureRaw, block as CFData, &error) as Data? else {
-            throw error?.takeRetainedValue() ?? Self.makeError("Không ký được AUTH token.")
+        guard let signed = SecKeyCreateSignature(
+            privateKey,
+            .rsaSignatureRaw,
+            digestInfo as CFData,
+            &error
+        ) as Data? else {
+            throw error?.takeRetainedValue() ?? Self.makeError("Không ký được khóa RSA ADB.")
         }
         return signed
     }
 
     private func encodeAndroidRSAPublicKey(comment: String) throws -> Data {
         var error: Unmanaged<CFError>?
-        guard let pubData = SecKeyCopyExternalRepresentation(publicKey, &error) as Data? else {
-            throw error?.takeRetainedValue() ?? Self.makeError("Không xuất được public key RSA.")
+        guard let rawKey = SecKeyCopyExternalRepresentation(publicKey, &error) as Data? else {
+            throw error?.takeRetainedValue() ?? Self.makeError("Không đọc được public key RSA.")
         }
 
-        let (modulusBE, exponentBE) = try Self.parsePKCS1RSAPublicKey(pubData)
-        guard modulusBE.count == 256 else {
-            throw Self.makeError("Chỉ hỗ trợ khóa RSA 2048-bit (hiện \(modulusBE.count * 8)-bit).")
+        let (modulusBE, exponent) = try parsePKCS1RSAPublicKey(rawKey)
+        let modulusBytes = trimLeadingZeros(modulusBE)
+        guard modulusBytes.count == 256 else {
+            throw Self.makeError("Khóa RSA ADB phải là 2048-bit (nhận \(modulusBytes.count * 8)-bit).")
         }
 
-        // Convert modulus (big-endian 256 bytes) -> 64 little-endian UInt32 words
-        let modulusBytes = Array(modulusBE.reversed())
-        var n = [UInt32](repeating: 0, count: 64)
-        for i in 0..<64 {
-            let b = i * 4
-            n[i] = UInt32(modulusBytes[b])
-                | (UInt32(modulusBytes[b + 1]) << 8)
-                | (UInt32(modulusBytes[b + 2]) << 16)
-                | (UInt32(modulusBytes[b + 3]) << 24)
-        }
+        let nWords = bytesBEToWordsLE(modulusBytes, wordCount: 64)
+        let n0inv = computeN0Inv(nWords[0])
+        let rrWords = computeRR(modulusWordsLE: nWords)
 
-        let exponent = exponentBE.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
-        let n0inv = Self.computeN0Inv(n[0])
-        let rr = Self.computeRR(modulus: n)
+        var structBytes = Data(capacity: 524)
+        structBytes.appendLittleEndian(UInt32(64))
+        structBytes.appendLittleEndian(n0inv)
+        for w in nWords { structBytes.appendLittleEndian(w) }
+        for w in rrWords { structBytes.appendLittleEndian(w) }
+        structBytes.appendLittleEndian(exponent)
 
-        // Android RSAPublicKey struct: len(4) + n0inv(4) + n(256) + rr(256) + exponent(4) = 524 bytes
-        var raw = Data(capacity: 524)
-        raw.appendLittleEndian(UInt32(64))
-        raw.appendLittleEndian(n0inv)
-        for word in n { raw.appendLittleEndian(word) }
-        for word in rr { raw.appendLittleEndian(word) }
-        raw.appendLittleEndian(exponent)
-
-        let b64 = raw.base64EncodedString()
-        return Data("\(b64) \(comment)\0".utf8)
+        let line = "\(structBytes.base64EncodedString()) \(comment)\0"
+        return Data(line.utf8)
     }
 
-    /// n0inv = -n0^(-1) mod 2^32 (Newton's method)
-    private static func computeN0Inv(_ n0: UInt32) -> UInt32 {
-        var inv: UInt32 = 1
-        for _ in 0..<32 {
-            inv = inv &* (2 &- n0 &* inv)
+    private func parsePKCS1RSAPublicKey(_ der: Data) throws -> (modulus: [UInt8], exponent: UInt32) {
+        let bytes = [UInt8](der)
+        var idx = 0
+
+        func readByte() throws -> UInt8 {
+            guard idx < bytes.count else { throw Self.makeError("DER RSA key bị cắt ngắn.") }
+            let b = bytes[idx]; idx += 1; return b
         }
-        return 0 &- inv
+
+        func readLength() throws -> Int {
+            let first = Int(try readByte())
+            if first < 0x80 { return first }
+            let count = first & 0x7F
+            var len = 0
+            for _ in 0..<count { len = (len << 8) | Int(try readByte()) }
+            return len
+        }
+
+        guard try readByte() == 0x30 else { throw Self.makeError("Invalid RSA SEQUENCE") }
+        _ = try readLength()
+        guard try readByte() == 0x02 else { throw Self.makeError("Invalid RSA modulus INTEGER") }
+        let modLen = try readLength()
+        guard idx + modLen <= bytes.count else { throw Self.makeError("Invalid RSA modulus length") }
+        let modBytes = Array(bytes[idx..<(idx + modLen)])
+        idx += modLen
+
+        guard try readByte() == 0x02 else { throw Self.makeError("Invalid RSA exponent INTEGER") }
+        let expLen = try readLength()
+        guard idx + expLen <= bytes.count else { throw Self.makeError("Invalid RSA exponent length") }
+        var exp: UInt32 = 0
+        for i in 0..<expLen {
+            exp = (exp << 8) | UInt32(bytes[idx + i])
+        }
+        return (modBytes, exp)
     }
 
-    /// rr = (2^4096) mod n, tính bằng 4096 bước nhân đôi + trừ modulus
-    private static func computeRR(modulus n: [UInt32]) -> [UInt32] {
-        var r = [UInt32](repeating: 0, count: 64)
-        r[0] = 1
-        for _ in 0..<4096 {
-            // r = r << 1
-            var carry: UInt32 = 0
-            for i in 0..<64 {
-                let nextCarry = r[i] >> 31
-                r[i] = (r[i] << 1) | carry
-                carry = nextCarry
-            }
-            // if carry == 1 || r >= n { r -= n }
-            if carry != 0 || compareWords(r, n) >= 0 {
-                var borrow: UInt64 = 0
-                for i in 0..<64 {
-                    let a = UInt64(r[i])
-                    let b = UInt64(n[i]) + borrow
-                    if a >= b {
-                        r[i] = UInt32(a - b)
-                        borrow = 0
-                    } else {
-                        r[i] = UInt32((a + (1 << 32)) - b)
-                        borrow = 1
-                    }
+    private func trimLeadingZeros(_ bytes: [UInt8]) -> [UInt8] {
+        var i = 0
+        while i < bytes.count && bytes[i] == 0 { i += 1 }
+        return Array(bytes[i...])
+    }
+
+    private func bytesBEToWordsLE(_ bytes: [UInt8], wordCount: Int) -> [UInt32] {
+        var words = [UInt32](repeating: 0, count: wordCount)
+        let n = bytes.count
+        for w in 0..<wordCount {
+            var val: UInt32 = 0
+            for b in 0..<4 {
+                let pos = n - 1 - (w * 4 + b)
+                if pos >= 0 {
+                    val |= UInt32(bytes[pos]) << (8 * b)
                 }
             }
+            words[w] = val
+        }
+        return words
+    }
+
+    private func computeN0Inv(_ n0: UInt32) -> UInt32 {
+        var x: UInt32 = 1
+        for _ in 0..<32 {
+            x = x &* (2 &- n0 &* x)
+        }
+        return 0 &- x
+    }
+
+    private func computeRR(modulusWordsLE n: [UInt32]) -> [UInt32] {
+        let wordCount = n.count
+        var r = [UInt32](repeating: 0, count: wordCount)
+        r[0] = 1
+        for _ in 0..<4096 {
+            r = doubleMod(r, mod: n)
         }
         return r
     }
 
-    private static func compareWords(_ a: [UInt32], _ b: [UInt32]) -> Int {
-        for i in stride(from: 63, through: 0, by: -1) {
+    private func doubleMod(_ a: [UInt32], mod m: [UInt32]) -> [UInt32] {
+        var out = [UInt32](repeating: 0, count: a.count)
+        var carry: UInt64 = 0
+        for i in 0..<a.count {
+            let v = (UInt64(a[i]) << 1) | carry
+            out[i] = UInt32(truncatingIfNeeded: v)
+            carry = v >> 32
+        }
+        if carry != 0 || compareLE(out, m) >= 0 {
+            var borrow: Int64 = 0
+            for i in 0..<out.count {
+                let diff = Int64(out[i]) - Int64(m[i]) - borrow
+                if diff < 0 {
+                    out[i] = UInt32(diff + (1 << 32))
+                    borrow = 1
+                } else {
+                    out[i] = UInt32(diff)
+                    borrow = 0
+                }
+            }
+        }
+        return out
+    }
+
+    private func compareLE(_ a: [UInt32], _ b: [UInt32]) -> Int {
+        for i in stride(from: a.count - 1, through: 0, by: -1) {
             if a[i] != b[i] { return a[i] > b[i] ? 1 : -1 }
         }
         return 0
     }
 
-    /// Parse DER PKCS#1 RSAPublicKey (SEQUENCE { modulus INTEGER, exponent INTEGER })
-    private static func parsePKCS1RSAPublicKey(_ data: Data) throws -> (modulus: Data, exponent: Data) {
-        let bytes = Array(data)
-        var idx = 0
-
-        func readTagAndLength(_ expectedTag: UInt8) throws -> Int {
-            guard idx < bytes.count, bytes[idx] == expectedTag else {
-                throw makeError("Dữ liệu public key RSA không đúng định dạng DER.")
-            }
-            idx += 1
-            guard idx < bytes.count else { throw makeError("DER bị cắt ngắn.") }
-            let lenByte = bytes[idx]
-            idx += 1
-            if (lenByte & 0x80) == 0 {
-                return Int(lenByte)
-            }
-            let numBytes = Int(lenByte & 0x7F)
-            guard numBytes > 0, numBytes <= 4, idx + numBytes <= bytes.count else {
-                throw makeError("Độ dài DER không hợp lệ.")
-            }
-            var length = 0
-            for _ in 0..<numBytes {
-                length = (length << 8) | Int(bytes[idx])
-                idx += 1
-            }
-            return length
-        }
-
-        _ = try readTagAndLength(0x30) // SEQUENCE
-        let modLen = try readTagAndLength(0x02) // INTEGER (modulus)
-        guard idx + modLen <= bytes.count else { throw makeError("Modulus bị cắt ngắn.") }
-        var mod = Array(bytes[idx..<(idx + modLen)])
-        idx += modLen
-        while mod.count > 1 && mod.first == 0 { mod.removeFirst() }
-
-        let expLen = try readTagAndLength(0x02) // INTEGER (exponent)
-        guard idx + expLen <= bytes.count else { throw makeError("Exponent bị cắt ngắn.") }
-        var exp = Array(bytes[idx..<(idx + expLen)])
-        while exp.count > 1 && exp.first == 0 { exp.removeFirst() }
-
-        return (Data(mod), Data(exp))
-    }
-
     private static func makeError(_ message: String) -> NSError {
-        NSError(domain: "DirectADB", code: -1, userInfo: [NSLocalizedDescriptionKey: message])
+        NSError(domain: "ADBBOX.DirectADB", code: -1, userInfo: [NSLocalizedDescriptionKey: message])
     }
 }
 
@@ -557,9 +754,10 @@ private extension Data {
     }
 
     func readUInt32LE(at offset: Int) -> UInt32 {
-        UInt32(self[offset])
-            | (UInt32(self[offset + 1]) << 8)
-            | (UInt32(self[offset + 2]) << 16)
-            | (UInt32(self[offset + 3]) << 24)
+        var value: UInt32 = 0
+        _ = Swift.withUnsafeMutableBytes(of: &value) { dest in
+            copyBytes(to: dest, from: offset..<(offset + 4))
+        }
+        return UInt32(littleEndian: value)
     }
 }

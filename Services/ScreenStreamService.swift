@@ -34,14 +34,15 @@ private final class H264AnnexBParser {
     private var totalBytes = 0
     private var gotSPS = false
     private var gotPPS = false
+    private var consumedDummyByte = false
+    private var expectDummyByte = true
     private var lastFPSDate = Date()
     private var lastStatsDate = Date()
-    private var sampleTextPreview: String = ""
 
     var onSampleBuffer: ((CMSampleBuffer, Int?) -> Void)?
-    var onStats: ((Int, Bool, Bool, String) -> Void)?
+    var onStats: ((Int, Bool, Bool) -> Void)?
 
-    func reset() {
+    func reset(expectDummyByte: Bool = true) {
         queue.async { [weak self] in
             guard let self else { return }
             self.annexBBuffer.removeAll(keepingCapacity: false)
@@ -52,7 +53,8 @@ private final class H264AnnexBParser {
             self.totalBytes = 0
             self.gotSPS = false
             self.gotPPS = false
-            self.sampleTextPreview = ""
+            self.expectDummyByte = expectDummyByte
+            self.consumedDummyByte = !expectDummyByte
             self.lastFPSDate = Date()
             self.lastStatsDate = Date()
         }
@@ -60,23 +62,25 @@ private final class H264AnnexBParser {
 
     func append(_ chunk: Data) {
         queue.async { [weak self] in
-            guard let self else { return }
-            self.totalBytes += chunk.count
-            if self.sampleTextPreview.isEmpty && !self.gotSPS && chunk.count > 0 {
-                // Nếu Box trả về chuỗi lỗi văn bản (không có start code H.264) thì lưu lại để hiển thị chẩn đoán
-                let head = chunk.prefix(120)
-                if let text = String(data: head, encoding: .utf8),
-                   text.contains("not found") || text.contains("ERROR") || text.contains("unable") || text.contains("permission") || text.contains("Usage:") {
-                    self.sampleTextPreview = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let self, !chunk.isEmpty else { return }
+            var data = chunk
+            if self.expectDummyByte && !self.consumedDummyByte {
+                // scrcpy với tunnel_forward=true + send_dummy_byte=true gửi đúng 1 byte 0x00 mở đầu
+                if data.first == 0x00 {
+                    data = Data(data.dropFirst(1))
                 }
+                self.consumedDummyByte = true
+                if data.isEmpty { return }
             }
-            self.annexBBuffer.append(chunk)
+
+            self.totalBytes += data.count
+            self.annexBBuffer.append(data)
             self.drainBuffer()
 
             let now = Date()
             if now.timeIntervalSince(self.lastStatsDate) >= 0.4 {
                 self.lastStatsDate = now
-                self.onStats?(self.totalBytes, self.gotSPS, self.gotPPS, self.sampleTextPreview)
+                self.onStats?(self.totalBytes, self.gotSPS, self.gotPPS)
             }
         }
     }
@@ -94,7 +98,7 @@ private final class H264AnnexBParser {
                     startOffsets.append((i, 3))
                     i += 3
                     continue
-                } else if bytes[i + 2] == 0 && bytes[i + 3] == 1 {
+                } else if i + 3 < count && bytes[i + 2] == 0 && bytes[i + 3] == 1 {
                     startOffsets.append((i, 4))
                     i += 4
                     continue
@@ -104,7 +108,6 @@ private final class H264AnnexBParser {
         }
 
         guard startOffsets.count >= 2 else {
-            // Giới hạn bộ đệm tránh phình RAM nếu luồng rác
             if count > 2_000_000 {
                 annexBBuffer.removeAll(keepingCapacity: false)
             }
@@ -174,7 +177,6 @@ private final class H264AnnexBParser {
     private func enqueueVideoFrame(_ nal: Data) {
         guard let formatDescription else { return }
 
-        // Chuyển Annex-B -> AVCC (4-byte big-endian length prefix)
         var avccLength = UInt32(nal.count).bigEndian
         var avccData = Data(capacity: 4 + nal.count)
         withUnsafeBytes(of: &avccLength) { avccData.append(contentsOf: $0) }
@@ -243,8 +245,8 @@ private final class H264AnnexBParser {
     }
 }
 
-/// Phát trực tiếp màn hình Android Box qua luồng nhị phân H.264 ("exec:screenrecord" — tương đương adb exec-out,
-/// không bị PTY chèn \r\n làm hỏng video) kết hợp kênh điều khiển cảm ứng/phím tách riêng.
+/// Điều khiển trực tiếp màn hình Android Box bằng **scrcpy-server v5.1 chính chủ** (chạy tốt từ Android 5.0 đến Android 16,
+/// gồm cả Amlogic TX3mini Android 7.1) trên **1 kết nối TCP ADB duy nhất** (đa luồng `sync:`, `shell:`, `localabstract:scrcpy`).
 @MainActor
 final class ScreenStreamService: ObservableObject {
     @Published private(set) var isStreaming = false
@@ -254,48 +256,24 @@ final class ScreenStreamService: ObservableObject {
     @Published private(set) var diagnosticText = ""
     @Published private(set) var fps: Int = 0
     @Published private(set) var receivedKB: Int = 0
-    @Published private(set) var deviceSize: CGSize = CGSize(width: 1920, height: 1080)
+    @Published private(set) var deviceSize: CGSize = CGSize(width: 1280, height: 720)
     @Published private(set) var errorMessage: String?
 
     let displayLayer = AVSampleBufferDisplayLayer()
 
+    private static let scrcpyVersion = "5.1"
+    private static let scrcpyRemotePath = "/data/local/tmp/scrcpy-server.jar"
+    private static let scrcpyDownloadURL = URL(string: "https://github.com/Genymobile/scrcpy/releases/download/v5.1/scrcpy-server-v5.1")!
+
     private let keyStore = ADBKeyStore()
     private let parser = H264AnnexBParser()
-    private var videoClient: DirectADBClient?
-    private var controlClient: DirectADBClient?
+    private var adbClient: DirectADBClient?
+    private var closeServerChannel: (() -> Void)?
+    private var closeVideoChannel: (() -> Void)?
     private var streamTask: Task<Void, Never>?
     private var controlQueue: [String] = []
     private var isFlushingControl = false
     private let stopFlag = AtomicStopFlag()
-
-    private struct StreamProfile {
-        let label: String
-        let command: String
-        let useExec: Bool
-    }
-
-    private static let profiles: [StreamProfile] = [
-        StreamProfile(
-            label: "exec 720p",
-            command: "screenrecord --output-format=h264 --size 1280x720 --bit-rate 2000000 --time-limit 180 -",
-            useExec: true
-        ),
-        StreamProfile(
-            label: "exec 480p",
-            command: "screenrecord --output-format=h264 --size 854x480 --bit-rate 1200000 --time-limit 180 -",
-            useExec: true
-        ),
-        StreamProfile(
-            label: "exec gốc",
-            command: "screenrecord --output-format=h264 --time-limit 180 -",
-            useExec: true
-        ),
-        StreamProfile(
-            label: "shell raw",
-            command: "stty raw -echo; screenrecord --output-format=h264 --time-limit 180 -",
-            useExec: false
-        )
-    ]
 
     init() {
         displayLayer.videoGravity = .resizeAspect
@@ -312,7 +290,7 @@ final class ScreenStreamService: ObservableObject {
                     self.hasVideoFrame = true
                     self.isConnecting = false
                     self.isStreaming = true
-                    self.statusMessage = "Đang phát trực tiếp"
+                    self.statusMessage = "scrcpy trực tiếp"
                 }
                 if let measuredFPS {
                     self.fps = measuredFPS
@@ -320,13 +298,11 @@ final class ScreenStreamService: ObservableObject {
             }
         }
 
-        parser.onStats = { [weak self] bytes, gotSPS, gotPPS, textPreview in
+        parser.onStats = { [weak self] bytes, gotSPS, gotPPS in
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.receivedKB = bytes / 1024
-                if !textPreview.isEmpty {
-                    self.diagnosticText = textPreview
-                } else if !self.hasVideoFrame {
+                if !self.hasVideoFrame {
                     self.diagnosticText = "Đã nhận \(self.receivedKB) KB · SPS:\(gotSPS ? "OK" : "…") PPS:\(gotPPS ? "OK" : "…")"
                 }
             }
@@ -341,104 +317,118 @@ final class ScreenStreamService: ObservableObject {
         hasVideoFrame = false
         errorMessage = nil
         receivedKB = 0
-        diagnosticText = "Đang mở luồng H.264 nhị phân (exec:)…"
-        statusMessage = "Đang kết nối \(box.host)…"
-        parser.reset()
+        statusMessage = "Đang khởi động scrcpy \(Self.scrcpyVersion)…"
+        diagnosticText = "Chuẩn bị scrcpy-server.jar…"
+        parser.reset(expectDummyByte: true)
 
         streamTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let keyPair = try self.keyStore.loadOrCreate()
+                // 1. Nạp scrcpy-server.jar (ưu tiên file nhúng sẵn trong app -> Documents -> tải từ GitHub nếu có mạng)
+                let serverData = try await self.loadScrcpyServerData()
+                if self.stopFlag.isStopped { return }
 
-                // 1. Kênh điều khiển cảm ứng & phím tách riêng
-                let ctrl = DirectADBClient(
+                // 2. Mở 1 kết nối TCP ADB DUY NHẤT (đa luồng) — tránh treo Android 7.1 Amlogic
+                self.statusMessage = "Đang kết nối ADB tới \(box.host)…"
+                self.diagnosticText = "Mở 1 kết nối TCP đa luồng…"
+                let keyPair = try self.keyStore.loadOrCreate()
+                let client = DirectADBClient(
                     host: box.host,
                     port: box.port,
                     privateKey: keyPair.privateKey,
                     publicKey: keyPair.publicKey
                 )
-                try await ctrl.connect(timeout: 15)
+                try await client.connect(timeout: 20)
                 if self.stopFlag.isStopped {
-                    ctrl.close()
+                    client.close()
                     return
                 }
-                self.controlClient = ctrl
+                self.adbClient = client
 
-                // Lấy độ phân giải thật của Box để ánh xạ chạm chính xác 1:1
-                if let sizeOut = try? await ctrl.executeShell("wm size", timeout: 5),
+                // 3. Lấy độ phân giải thật của Box
+                if let sizeOut = try? await client.executeShell("wm size", timeout: 5),
                    let parsed = Self.parseWMSize(sizeOut) {
                     self.deviceSize = parsed
                 }
 
-                // 2. Kênh video H.264 nhị phân thời gian thực
-                var profileIndex = 0
-                let h264Parser = self.parser
-                let stopFlag = self.stopFlag
+                // 4. Đẩy scrcpy-server.jar lên Box nếu chưa có hoặc khác dung lượng
+                let existingSizeText = (try? await client.executeShell("wc -c < \(Self.scrcpyRemotePath) 2>/dev/null || echo 0", timeout: 5)) ?? "0"
+                let existingSize = Int(existingSizeText.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+                if existingSize != serverData.count {
+                    self.statusMessage = "Đang đẩy scrcpy-server lên Box…"
+                    self.diagnosticText = "adb push \(serverData.count / 1024) KB…"
+                    try await client.pushFile(data: serverData, remotePath: Self.scrcpyRemotePath)
+                } else {
+                    self.diagnosticText = "scrcpy-server đã sẵn sàng trên Box"
+                }
+                if self.stopFlag.isStopped { return }
 
-                while !stopFlag.isStopped {
-                    let profile = Self.profiles[min(profileIndex, Self.profiles.count - 1)]
-                    self.diagnosticText = "Thử chế độ: \(profile.label)"
-                    self.statusMessage = "Đang mở màn hình (\(profile.label))…"
-                    h264Parser.reset()
+                // 5. Dọn phiên scrcpy cũ (nếu có) và khởi chạy scrcpy-server v5.1
+                _ = try? await client.executeShell("pkill -f com.genymobile.scrcpy.Server 2>/dev/null || true", timeout: 4)
+                try? await Task.sleep(nanoseconds: 120_000_000)
 
-                    let vid = DirectADBClient(
-                        host: box.host,
-                        port: box.port,
-                        privateKey: keyPair.privateKey,
-                        publicKey: keyPair.publicKey
-                    )
-                    do {
-                        try await vid.connect(timeout: 15)
-                        if stopFlag.isStopped {
-                            vid.close()
-                            break
-                        }
-                        self.videoClient = vid
-                        self.isStreaming = true
+                let launchCmd = "shell:CLASSPATH=\(Self.scrcpyRemotePath) app_process / com.genymobile.scrcpy.Server \(Self.scrcpyVersion) tunnel_forward=true audio=false control=false video_codec=h264 max_size=1280 video_bit_rate=2500000 max_fps=30 send_device_meta=false send_codec_meta=false send_frame_meta=false send_dummy_byte=true cleanup=true"
 
-                        let startTime = Date()
-                        try await vid.streamShell(
-                            profile.command,
-                            useExec: profile.useExec,
-                            shouldStop: { stopFlag.isStopped },
-                            onChunk: { chunk in
-                                h264Parser.append(chunk)
+                self.statusMessage = "Đang chạy scrcpy-server trên Box…"
+                self.diagnosticText = "Khởi chạy app_process scrcpy \(Self.scrcpyVersion)…"
+
+                self.closeServerChannel = try await client.openStreamingChannel(
+                    destination: launchCmd,
+                    timeout: 10,
+                    onData: { [weak self] chunk in
+                        if let text = String(data: chunk, encoding: .utf8)?
+                            .trimmingCharacters(in: .whitespacesAndNewlines),
+                           !text.isEmpty {
+                            DispatchQueue.main.async {
+                                guard let self, !self.hasVideoFrame else { return }
+                                self.diagnosticText = text
                             }
-                        )
-                        vid.close()
-                        self.videoClient = nil
-
-                        if stopFlag.isStopped { break }
-                        let ranSeconds = Date().timeIntervalSince(startTime)
-                        if !self.hasVideoFrame || ranSeconds < 3 {
-                            if profileIndex + 1 < Self.profiles.count {
-                                profileIndex += 1
-                                continue
-                            } else {
-                                let detail = self.diagnosticText.isEmpty ? "Android Box không hỗ trợ screenrecord --output-format=h264 hoặc chặn quay màn hình." : self.diagnosticText
-                                throw NSError(domain: "ADBBOX", code: -1, userInfo: [NSLocalizedDescriptionKey: detail])
-                            }
-                        } else {
-                            // Nối lại mượt sau mỗi chu kỳ 180s của screenrecord
-                            try? await Task.sleep(nanoseconds: 150_000_000)
-                        }
-                    } catch {
-                        vid.close()
-                        self.videoClient = nil
-                        if stopFlag.isStopped { break }
-                        if !self.hasVideoFrame && profileIndex + 1 < Self.profiles.count {
-                            profileIndex += 1
-                        } else {
-                            throw error
                         }
                     }
+                )
+
+                // 6. Chờ và mở socket `localabstract:scrcpy` ngay trên CÙNG kết nối TCP
+                let h264Parser = self.parser
+                var openedVideo = false
+                for attempt in 1...40 {
+                    if self.stopFlag.isStopped { return }
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    do {
+                        self.closeVideoChannel = try await client.openStreamingChannel(
+                            destination: "localabstract:scrcpy",
+                            timeout: 3,
+                            onData: { chunk in
+                                h264Parser.append(chunk)
+                            },
+                            onClose: { [weak self] in
+                                DispatchQueue.main.async {
+                                    guard let self, !self.stopFlag.isStopped else { return }
+                                    self.statusMessage = "Luồng hình ảnh đã ngắt"
+                                    self.isStreaming = false
+                                }
+                            }
+                        )
+                        openedVideo = true
+                        self.isStreaming = true
+                        self.statusMessage = "Đã nối scrcpy, chờ khung hình…"
+                        break
+                    } catch {
+                        if attempt % 4 == 0 && !self.hasVideoFrame {
+                            self.diagnosticText = "Đang chờ scrcpy-server mở socket (\(attempt)/40)…"
+                        }
+                    }
+                }
+
+                if !openedVideo && !self.stopFlag.isStopped {
+                    let detail = self.diagnosticText.isEmpty ? "Không mở được socket localabstract:scrcpy trên Box." : self.diagnosticText
+                    throw NSError(domain: "ADBBOX.scrcpy", code: -2, userInfo: [NSLocalizedDescriptionKey: detail])
                 }
             } catch {
                 if !self.stopFlag.isStopped {
                     self.isConnecting = false
                     self.isStreaming = false
                     self.errorMessage = error.localizedDescription
-                    self.statusMessage = "Không nhận được hình ảnh"
+                    self.statusMessage = "Không kết nối được scrcpy"
                 }
             }
         }
@@ -448,10 +438,12 @@ final class ScreenStreamService: ObservableObject {
         stopFlag.set(true)
         streamTask?.cancel()
         streamTask = nil
-        videoClient?.close()
-        videoClient = nil
-        controlClient?.close()
-        controlClient = nil
+        closeVideoChannel?()
+        closeVideoChannel = nil
+        closeServerChannel?()
+        closeServerChannel = nil
+        adbClient?.close()
+        adbClient = nil
         controlQueue.removeAll()
         isFlushingControl = false
         isStreaming = false
@@ -459,12 +451,47 @@ final class ScreenStreamService: ObservableObject {
         hasVideoFrame = false
         fps = 0
         receivedKB = 0
-        parser.reset()
+        parser.reset(expectDummyByte: true)
         displayLayer.flushAndRemoveImage()
         statusMessage = "Đã thoát điều khiển"
     }
 
-    // MARK: - Điều khiển cảm ứng & phím (chạy bất đồng bộ qua kênh control tách riêng)
+    // MARK: - Nạp scrcpy-server.jar
+
+    private func loadScrcpyServerData() async throws -> Data {
+        // 1. Ưu tiên file scrcpy-server.jar đã được Codemagic tải và nhúng sẵn vào app
+        if let bundleURL = Bundle.main.url(forResource: "scrcpy-server", withExtension: "jar"),
+           let data = try? Data(contentsOf: bundleURL),
+           data.count > 100_000 {
+            return data
+        }
+
+        // 2. Bộ nhớ đệm trên iPhone
+        let cacheURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("scrcpy-server-\(Self.scrcpyVersion).jar")
+        if let cacheURL,
+           let data = try? Data(contentsOf: cacheURL),
+           data.count > 100_000 {
+            return data
+        }
+
+        // 3. Tự tải từ GitHub chính chủ nếu iPhone có Internet (4G/Wi-Fi)
+        diagnosticText = "Đang tải scrcpy-server v\(Self.scrcpyVersion) (717 KB)…"
+        let (downloaded, response) = try await URLSession.shared.data(from: Self.scrcpyDownloadURL)
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode), downloaded.count > 100_000 else {
+            throw NSError(
+                domain: "ADBBOX.scrcpy",
+                code: -3,
+                userInfo: [NSLocalizedDescriptionKey: "Chưa có scrcpy-server.jar trong app và không tải được từ GitHub. Hãy build lại qua Codemagic hoặc bật 4G/Internet 1 lần để app tải 717 KB."]
+            )
+        }
+        if let cacheURL {
+            try? downloaded.write(to: cacheURL, options: .atomic)
+        }
+        return downloaded
+    }
+
+    // MARK: - Điều khiển cảm ứng & phím (chạy đa luồng trên CÙNG 1 kết nối TCP)
 
     func sendTap(normalized point: CGPoint) {
         let x = max(0, min(Int(deviceSize.width) - 1, Int(point.x * deviceSize.width)))
@@ -510,8 +537,8 @@ final class ScreenStreamService: ObservableObject {
             defer { self.isFlushingControl = false }
             while !self.stopFlag.isStopped, !self.controlQueue.isEmpty {
                 let cmd = self.controlQueue.removeFirst()
-                if let ctrl = self.controlClient, ctrl.isConnected {
-                    _ = try? await ctrl.executeShell(cmd, timeout: 4)
+                if let client = self.adbClient, client.isConnected {
+                    _ = try? await client.executeShell(cmd, timeout: 4)
                 }
             }
         }
