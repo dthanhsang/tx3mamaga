@@ -172,7 +172,7 @@ enum XLSXExporter {
             files.append(("xl/worksheets/sheet\(sIdx + 1).xml", Data(sheetXML.utf8)))
         }
 
-        return buildZip(files: files)
+        return buildZipStore(files: files)
     }
 
     private static func columnLetter(_ index: Int) -> String {
