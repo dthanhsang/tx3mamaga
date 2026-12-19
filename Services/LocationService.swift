@@ -130,22 +130,45 @@ final class LocationService: NSObject, ObservableObject, CLLocationManagerDelega
     private func reverseGeocode(location: CLLocation) async -> String? {
         await withCheckedContinuation { continuation in
             geocoder.cancelGeocode()
-            geocoder.reverseGeocodeLocation(location) { placemarks, _ in
+            geocoder.reverseGeocodeLocation(location, preferredLocale: Locale(identifier: "vi_VN")) { placemarks, _ in
                 guard let p = placemarks?.first else {
                     continuation.resume(returning: nil)
                     return
                 }
-                let parts = [
-                    p.name,
-                    p.subLocality,
-                    p.locality,
-                    p.administrativeArea
-                ].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
-                 .filter { !$0.isEmpty }
+
+                // Ghép số nhà + tên đường/ngõ/phố đầy đủ theo địa chỉ Việt Nam
+                let sub = p.subThoroughfare?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let road = p.thoroughfare?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let streetLine: String
+                if !sub.isEmpty && !road.isEmpty {
+                    streetLine = road.localizedCaseInsensitiveContains(sub) ? road : "\(sub) \(road)"
+                } else {
+                    streetLine = !road.isEmpty ? road : sub
+                }
+
+                var rawParts: [String] = []
+                if let name = p.name?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !name.isEmpty,
+                   name != road,
+                   name != sub,
+                   !streetLine.localizedCaseInsensitiveContains(name),
+                   !name.localizedCaseInsensitiveContains(streetLine) {
+                    rawParts.append(name)
+                }
+                if !streetLine.isEmpty {
+                    rawParts.append(streetLine)
+                }
+                for field in [p.subLocality, p.subAdministrativeArea, p.locality, p.administrativeArea] {
+                    if let v = field?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty {
+                        rawParts.append(v)
+                    }
+                }
 
                 var unique: [String] = []
-                for part in parts where !unique.contains(part) {
-                    unique.append(part)
+                for part in rawParts {
+                    if !unique.contains(where: { $0.caseInsensitiveCompare(part) == .orderedSame }) {
+                        unique.append(part)
+                    }
                 }
                 continuation.resume(returning: unique.isEmpty ? nil : unique.joined(separator: ", "))
             }

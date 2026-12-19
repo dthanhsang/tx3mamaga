@@ -19,10 +19,12 @@ final class BoxStore: ObservableObject {
     @Published private(set) var boxes: [AndroidBox] = []
     @Published private(set) var macros: [ADBMacro] = []
     @Published private(set) var installations: [BoxInstallation] = []
+    @Published private(set) var installationHistory: [InstallationHistoryEntry] = []
 
     private let boxesKey = "adbbox.saved-boxes.v1"
     private let macrosKey = "adbbox.saved-macros.v1"
     private let installationsKey = "adbbox.saved-installations.v1"
+    private let installationHistoryKey = "adbbox.installation-history.v1"
 
     private var localMirrorURL: URL? {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?
@@ -80,6 +82,16 @@ final class BoxStore: ObservableObject {
                 macros = m
                 persistMacrosToDefaults()
             }
+        }
+        if let data = UserDefaults.standard.data(forKey: installationHistoryKey),
+           let decoded = try? JSONDecoder().decode([InstallationHistoryEntry].self, from: data) {
+            installationHistory = decoded
+        } else if let url = localMirrorURL,
+                  let data = try? Data(contentsOf: url),
+                  let mirror = try? JSONDecoder().decode(BoxBackupPayload.self, from: data),
+                  let hist = mirror.installationHistory, !hist.isEmpty {
+            installationHistory = hist
+            persistHistoryToDefaults()
         }
     }
 
@@ -312,6 +324,11 @@ final class BoxStore: ObservableObject {
         clean.note = clean.note?.trimmingCharacters(in: .whitespacesAndNewlines)
         if clean.note?.isEmpty == true { clean.note = nil }
         installations.insert(clean, at: 0)
+        appendHistory(
+            for: clean,
+            actionType: clean.actionType,
+            summary: "Lắp đặt mới • \(clean.service.rawValue)"
+        )
         persistInstallations()
     }
 
@@ -326,13 +343,85 @@ final class BoxStore: ObservableObject {
         if clean.email?.isEmpty == true { clean.email = nil }
         clean.note = clean.note?.trimmingCharacters(in: .whitespacesAndNewlines)
         if clean.note?.isEmpty == true { clean.note = nil }
+        let previous = installations[idx]
         installations[idx] = clean
+
+        let summary: String
+        switch clean.actionType {
+        case .replaceFaulty:
+            summary = "Đổi MAC: \(previous.macAddress) → \(clean.macAddress)"
+        case .switchService:
+            summary = "Đổi dịch vụ: \(previous.service.rawValue) → \(clean.service.rawValue)"
+        case .retrieve:
+            summary = "Thu hồi box (trước đó: \(previous.service.rawValue))"
+        case .newInstall:
+            summary = "Cập nhật thông tin (\(clean.service.rawValue))"
+        }
+        appendHistory(
+            for: clean,
+            actionType: clean.actionType,
+            summary: summary,
+            overrideOldMAC: clean.oldMacAddress ?? (previous.macAddress != clean.macAddress ? previous.macAddress : nil),
+            overridePrevService: clean.previousService ?? (previous.service != clean.service ? previous.service : nil)
+        )
         persistInstallations()
+    }
+
+    private func appendHistory(
+        for item: BoxInstallation,
+        actionType: InstallationActionType,
+        summary: String,
+        overrideOldMAC: String? = nil,
+        overridePrevService: BoxServiceType? = nil
+    ) {
+        let entry = InstallationHistoryEntry(
+            installationId: item.id,
+            timestamp: .now,
+            actionType: actionType,
+            summary: summary,
+            macAddress: item.macAddress,
+            oldMacAddress: overrideOldMAC,
+            service: item.service,
+            previousService: overridePrevService,
+            address: item.address,
+            room: item.room,
+            note: item.note
+        )
+        installationHistory.insert(entry, at: 0)
+        persistHistoryToDefaults()
     }
 
     func removeInstallation(_ item: BoxInstallation) {
         installations.removeAll { $0.id == item.id }
         persistInstallations()
+    }
+
+    func history(in range: ExportDateRange, customStart: Date? = nil, customEnd: Date? = nil) -> [InstallationHistoryEntry] {
+        let now = Date()
+        let cal = Calendar.current
+        switch range {
+        case .all:
+            return installationHistory
+        case .today:
+            return installationHistory.filter { cal.isDateInToday($0.timestamp) }
+        case .last7Days:
+            guard let cutoff = cal.date(byAdding: .day, value: -7, to: now) else { return installationHistory }
+            return installationHistory.filter { $0.timestamp >= cutoff }
+        case .last30Days:
+            guard let cutoff = cal.date(byAdding: .day, value: -30, to: now) else { return installationHistory }
+            return installationHistory.filter { $0.timestamp >= cutoff }
+        case .last90Days:
+            guard let cutoff = cal.date(byAdding: .day, value: -90, to: now) else { return installationHistory }
+            return installationHistory.filter { $0.timestamp >= cutoff }
+        case .last1Year:
+            guard let cutoff = cal.date(byAdding: .year, value: -1, to: now) else { return installationHistory }
+            return installationHistory.filter { $0.timestamp >= cutoff }
+        case .custom:
+            let start = customStart.map { cal.startOfDay(for: $0) } ?? .distantPast
+            let endBase = customEnd.map { cal.startOfDay(for: $0) } ?? now
+            let end = cal.date(byAdding: DateComponents(day: 1, second: -1), to: endBase) ?? endBase
+            return installationHistory.filter { $0.timestamp >= start && $0.timestamp <= end }
+        }
     }
 
     // MARK: - Date Filtering
@@ -402,7 +491,7 @@ final class BoxStore: ObservableObject {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
-        let payload = BoxBackupPayload(boxes: boxes, macros: macros, installations: installations)
+        let payload = BoxBackupPayload(boxes: boxes, macros: macros, installations: installations, installationHistory: installationHistory)
         return try encoder.encode(payload)
     }
 
@@ -669,8 +758,36 @@ final class BoxStore: ObservableObject {
         return XLSXExporter.SheetSpec(name: "BaoCao LapDat", headers: headers, rows: rows, columnWidths: widths)
     }
 
+    private func buildHistorySheet(range: ExportDateRange, customStart: Date?, customEnd: Date?) -> XLSXExporter.SheetSpec {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "dd/MM/yyyy HH:mm"
+        let list = history(in: range, customStart: customStart, customEnd: customEnd)
+        let headers = ["STT", "Thời gian", "Loại tác vụ", "Chi tiết thay đổi", "MAC hiện tại", "MAC cũ", "Dịch vụ hiện tại", "Dịch vụ cũ", "Địa chỉ", "Phòng", "Ghi chú"]
+        let rows: [[XLSXExporter.Cell]] = list.enumerated().map { idx, h in
+            let style = h.actionType == .newInstall ? 2 : (h.actionType == .retrieve ? 3 : 4)
+            return [
+                XLSXExporter.Cell("\(idx + 1)"),
+                XLSXExporter.Cell(formatter.string(from: h.timestamp)),
+                XLSXExporter.Cell(h.actionType.rawValue, style: style),
+                XLSXExporter.Cell(h.summary),
+                XLSXExporter.Cell(h.macAddress),
+                XLSXExporter.Cell(h.oldMacAddress ?? ""),
+                XLSXExporter.Cell(h.service.rawValue),
+                XLSXExporter.Cell(h.previousService?.rawValue ?? ""),
+                XLSXExporter.Cell(h.address),
+                XLSXExporter.Cell(h.room ?? ""),
+                XLSXExporter.Cell(h.note ?? "")
+            ]
+        }
+        let widths: [Double] = [6, 18, 18, 30, 20, 20, 20, 20, 34, 10, 26]
+        return XLSXExporter.SheetSpec(name: "NhatKy ThayDoi", headers: headers, rows: rows, columnWidths: widths)
+    }
+
     func exportInstallationsExcelXLSXData(range: ExportDateRange = .all, customStart: Date? = nil, customEnd: Date? = nil) -> Data {
-        XLSXExporter.buildMultiSheetWorkbook(sheets: [buildInstallSheet(range: range, customStart: customStart, customEnd: customEnd)])
+        XLSXExporter.buildMultiSheetWorkbook(sheets: [
+            buildInstallSheet(range: range, customStart: customStart, customEnd: customEnd),
+            buildHistorySheet(range: range, customStart: customStart, customEnd: customEnd)
+        ])
     }
 
     func exportCombinedWorkbookXLSXData(range: ExportDateRange = .all, customStart: Date? = nil, customEnd: Date? = nil) -> Data {
@@ -704,6 +821,7 @@ final class BoxStore: ObservableObject {
         return XLSXExporter.buildMultiSheetWorkbook(sheets: [
             buildADBSheet(range: range, customStart: customStart, customEnd: customEnd),
             buildInstallSheet(range: range, customStart: customStart, customEnd: customEnd),
+            buildHistorySheet(range: range, customStart: customStart, customEnd: customEnd),
             statsSheet
         ])
     }
@@ -733,9 +851,15 @@ final class BoxStore: ObservableObject {
         }
     }
 
+    private func persistHistoryToDefaults() {
+        if let data = try? JSONEncoder().encode(installationHistory) {
+            UserDefaults.standard.set(data, forKey: installationHistoryKey)
+        }
+    }
+
     private func persistLocalMirror() {
         guard let url = localMirrorURL else { return }
-        let payload = BoxBackupPayload(boxes: boxes, macros: macros, installations: installations)
+        let payload = BoxBackupPayload(boxes: boxes, macros: macros, installations: installations, installationHistory: installationHistory)
         if let data = try? JSONEncoder().encode(payload) {
             try? data.write(to: url, options: .atomic)
         }

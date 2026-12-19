@@ -112,6 +112,33 @@ private enum InstallEditMode: String, Identifiable {
     }
 }
 
+private enum InstallListBucket: String, CaseIterable, Identifiable {
+    case international = "Quốc tế"
+    case japanese = "Nhật"
+    case newhome = "Newhome"
+    case sakura = "Sakura"
+    case retrieved = "Đã thu hồi"
+
+    var id: String { rawValue }
+
+    var serviceType: BoxServiceType? {
+        switch self {
+        case .international: return .international
+        case .japanese: return .japanese
+        case .newhome: return .newhome
+        case .sakura: return .sakura
+        case .retrieved: return nil
+        }
+    }
+
+    var accentColor: Color {
+        switch self {
+        case .international, .japanese, .newhome, .sakura: return FBTheme.blue
+        case .retrieved: return FBTheme.red
+        }
+    }
+}
+
 private enum LogFilter: String, CaseIterable, Identifiable {
     case all = "Tất cả"
     case commands = "Lệnh"
@@ -262,6 +289,8 @@ struct ContentView: View {
     @State private var editAlertTitle = ""
     @State private var editAlertMessage = ""
     @State private var showEditAlert = false
+    @State private var installListBucket: InstallListBucket = .international
+    @State private var showInstallHistorySheet = false
     @State private var searchText = ""
 
     @State private var commandText = "getprop ro.product.model"
@@ -574,6 +603,9 @@ struct ContentView: View {
             }
         } message: {
             Text(pendingPowerAction?.detail ?? "")
+        }
+        .sheet(isPresented: $showInstallHistorySheet) {
+            installHistorySheet
         }
         .sheet(item: $editingInstallMode, onDismiss: { editingInstallTarget = nil }) { mode in
             if let target = editingInstallTarget {
@@ -2863,10 +2895,21 @@ struct ContentView: View {
 
     // MARK: - Helpers cho Lắp đặt Box & Quét MAC OCR
 
+    private func installations(in bucket: InstallListBucket) -> [BoxInstallation] {
+        switch bucket {
+        case .retrieved:
+            return store.installations.filter { $0.actionType == .retrieve }
+        case .international, .japanese, .newhome, .sakura:
+            guard let svc = bucket.serviceType else { return [] }
+            return store.installations.filter { $0.actionType != .retrieve && $0.service == svc }
+        }
+    }
+
     private var filteredInstallations: [BoxInstallation] {
+        let base = installations(in: installListBucket)
         let q = installSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return store.installations }
-        return store.installations.filter { item in
+        guard !q.isEmpty else { return base }
+        return base.filter { item in
             item.address.lowercased().contains(q)
                 || item.macAddress.lowercased().contains(q)
                 || item.service.rawValue.lowercased().contains(q)
@@ -2937,18 +2980,13 @@ struct ContentView: View {
             showNotice("Thiếu địa chỉ MAC", "Hãy nhập địa chỉ MAC hoặc chụp/chọn ảnh để tự động quét.", style: .error)
             return
         }
-        if installActionType == .replaceFaulty && oldMac.isEmpty {
-            showNotice("Thiếu MAC cũ (lỗi)", "Khi thay thế box lỗi, hãy nhập cả địa chỉ MAC cũ bị lỗi.", style: .error)
-            return
-        }
-
         let item = BoxInstallation(
-            actionType: installActionType,
+            actionType: .newInstall,
             address: addr,
             macAddress: mac,
-            oldMacAddress: installActionType == .replaceFaulty ? oldMac : nil,
+            oldMacAddress: nil,
             service: installService,
-            previousService: installActionType == .switchService ? installPreviousService : nil,
+            previousService: nil,
             room: installRoom,
             email: installEmail,
             note: installNote,
@@ -2956,7 +2994,7 @@ struct ContentView: View {
             longitude: installLon ?? locationService.lastLongitude
         )
 
-        if installActionType == .newInstall && !store.findDuplicateInstallations(for: mac).isEmpty {
+        if !store.findDuplicateInstallations(for: mac).isEmpty {
             pendingDuplicateInstall = item
             return
         }
@@ -3017,29 +3055,6 @@ struct ContentView: View {
             Label("Ghi nhận lắp đặt Box", systemImage: "wrench.and.screwdriver.fill")
                 .font(.system(size: 15, weight: .bold))
                 .foregroundColor(FBTheme.textPrimary)
-
-            // Loại tác vụ: Lắp đặt mới / Thu hồi box / Thay thế box lỗi / Chuyển đổi dịch vụ
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Loại tác vụ")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(FBTheme.textSecondary)
-                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
-                    ForEach(InstallationActionType.allCases) { act in
-                        let active = installActionType == act
-                        Button {
-                            installActionType = act
-                        } label: {
-                            Text(act.rawValue)
-                                .font(.system(size: 11.5, weight: .bold))
-                                .foregroundColor(active ? .white : FBTheme.textPrimary)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 8)
-                                .background(active ? FBTheme.blue : FBTheme.inputBg)
-                                .clipShape(RoundedRectangle(cornerRadius: 8))
-                        }
-                    }
-                }
-            }
 
             // Địa chỉ (tự lấy GPS hoặc nhập tay)
             VStack(alignment: .leading, spacing: 4) {
@@ -3134,83 +3149,6 @@ struct ContentView: View {
                     .background(FBTheme.amber.opacity(0.14))
                     .clipShape(RoundedRectangle(cornerRadius: 8))
                 }
-            }
-
-            if installActionType == .replaceFaulty {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Địa chỉ MAC cũ (box lỗi)")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(FBTheme.red)
-                    TextField("Nhập MAC box lỗi cần thay thế", text: $installOldMAC)
-                        .font(.system(size: 13, design: .monospaced))
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.characters)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 9)
-                        .background(FBTheme.inputBg)
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                }
-            }
-
-            if installActionType == .switchService {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Dịch vụ cũ (trước khi chuyển)")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(FBTheme.amber)
-                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
-                        ForEach(BoxServiceType.allCases) { svc in
-                            let active = installPreviousService == svc
-                            Button { installPreviousService = svc } label: {
-                                Text(svc.rawValue)
-                                    .font(.system(size: 11, weight: .bold))
-                                    .foregroundColor(active ? .white : FBTheme.textPrimary)
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 7)
-                                    .background(active ? FBTheme.amber : FBTheme.inputBg)
-                                    .clipShape(RoundedRectangle(cornerRadius: 7))
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Dịch vụ chạy (4 lựa chọn bắt buộc)
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Dịch vụ chạy")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(FBTheme.textSecondary)
-                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
-                    ForEach(BoxServiceType.allCases) { svc in
-                        let active = installService == svc
-                        Button {
-                            installService = svc
-                        } label: {
-                            Text(svc.rawValue)
-                                .font(.system(size: 12, weight: .bold))
-                                .foregroundColor(active ? .white : FBTheme.textPrimary)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 9)
-                                .background(active ? FBTheme.blue : FBTheme.inputBg)
-                                .clipShape(RoundedRectangle(cornerRadius: 8))
-                        }
-                    }
-                }
-            }
-
-            // Email
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Email")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(FBTheme.textSecondary)
-                TextField("example@gmail.com", text: $installEmail)
-                    .font(.system(size: 13))
-                    .keyboardType(.emailAddress)
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 9)
-                    .background(FBTheme.inputBg)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
             }
 
             // Ghi chú thêm
@@ -3322,13 +3260,53 @@ struct ContentView: View {
             .fbCardStyle()
         } else {
             VStack(alignment: .leading, spacing: 10) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Danh sách đã lắp đặt (\(store.installations.count))")
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundColor(FBTheme.textPrimary)
-                    Text("Chạm vào 1 box để đổi mới, chuyển dịch vụ, thu hồi hoặc sửa thông tin.")
-                        .font(.system(size: 11))
-                        .foregroundColor(FBTheme.textSecondary)
+                HStack(alignment: .top) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Danh sách Box (\(store.installations.count))")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundColor(FBTheme.textPrimary)
+                        Text("Chạm vào 1 box để đổi mới, chuyển dịch vụ, thu hồi hoặc sửa.")
+                            .font(.system(size: 11))
+                            .foregroundColor(FBTheme.textSecondary)
+                    }
+                    Spacer()
+                    Button {
+                        showInstallHistorySheet = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "clock.arrow.circlepath")
+                            Text("Nhật ký (\(store.installationHistory.count))")
+                        }
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(FBTheme.blue)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 6)
+                        .background(FBTheme.blueSoft)
+                        .clipShape(Capsule())
+                    }
+                }
+
+                // 5 danh sách tách riêng: 4 dịch vụ hoạt động + Đã thu hồi
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(InstallListBucket.allCases) { bucket in
+                            let active = installListBucket == bucket
+                            let cnt = installations(in: bucket).count
+                            Button {
+                                withAnimation(.easeOut(duration: 0.15)) {
+                                    installListBucket = bucket
+                                }
+                            } label: {
+                                Text("\(bucket.rawValue) (\(cnt))")
+                                    .font(.system(size: 11.5, weight: .bold))
+                                    .foregroundColor(active ? .white : (bucket == .retrieved ? FBTheme.red : FBTheme.textSecondary))
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 7)
+                                    .background(active ? bucket.accentColor : (bucket == .retrieved ? FBTheme.redSoft : FBTheme.inputBg))
+                                    .clipShape(Capsule())
+                            }
+                        }
+                    }
                 }
 
                 HStack(spacing: 6) {
@@ -3343,6 +3321,14 @@ struct ContentView: View {
                 .padding(.vertical, 7)
                 .background(FBTheme.inputBg)
                 .clipShape(RoundedRectangle(cornerRadius: 8))
+
+                if filteredInstallations.isEmpty {
+                    Text(installListBucket == .retrieved ? "Chưa có box nào trong danh sách Đã thu hồi." : "Chưa có box nào đang chạy dịch vụ \(installListBucket.rawValue).")
+                        .font(.system(size: 12))
+                        .foregroundColor(FBTheme.textSecondary)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(.vertical, 14)
+                }
 
                 ForEach(filteredInstallations) { item in
                     VStack(alignment: .leading, spacing: 4) {
@@ -3458,40 +3444,63 @@ struct ContentView: View {
                 .padding(.horizontal, 6)
 
                 VStack(spacing: 8) {
-                    actionSheetRow(
-                        title: "Thay thế box lỗi (đổi MAC)",
-                        subtitle: "Đổi sang MAC mới, tự lưu lại MAC cũ",
-                        icon: "arrow.left.arrow.right.circle.fill",
-                        color: FBTheme.amber
-                    ) {
-                        openInstallEditor(item, mode: .replaceFaulty)
-                    }
+                    if item.actionType == .retrieve {
+                        HStack(spacing: 8) {
+                            Image(systemName: "lock.fill")
+                                .foregroundColor(FBTheme.red)
+                            Text("Box đã thu hồi — không thể chuyển đổi dịch vụ hoặc thay thế.")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(FBTheme.red)
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(FBTheme.red.opacity(0.12))
+                        .clipShape(RoundedRectangle(cornerRadius: 11))
 
-                    actionSheetRow(
-                        title: "Chuyển đổi dịch vụ",
-                        subtitle: "Chọn dịch vụ mới, lưu lịch sử dịch vụ cũ",
-                        icon: "arrow.triangle.2.circlepath.circle.fill",
-                        color: FBTheme.blue
-                    ) {
-                        openInstallEditor(item, mode: .switchService)
-                    }
+                        actionSheetRow(
+                            title: "Chỉnh sửa thông tin",
+                            subtitle: "Cập nhật ghi chú, địa chỉ hoặc liên hệ",
+                            icon: "pencil.circle.fill",
+                            color: FBTheme.green
+                        ) {
+                            openInstallEditor(item, mode: .editInfo)
+                        }
+                    } else {
+                        actionSheetRow(
+                            title: "Thay thế box lỗi (đổi MAC)",
+                            subtitle: "Đổi sang MAC mới, tự lưu lại MAC cũ",
+                            icon: "arrow.left.arrow.right.circle.fill",
+                            color: FBTheme.amber
+                        ) {
+                            openInstallEditor(item, mode: .replaceFaulty)
+                        }
 
-                    actionSheetRow(
-                        title: "Chỉnh sửa thông tin",
-                        subtitle: "Sửa địa chỉ, phòng, MAC, dịch vụ, email, ghi chú",
-                        icon: "pencil.circle.fill",
-                        color: FBTheme.green
-                    ) {
-                        openInstallEditor(item, mode: .editInfo)
-                    }
+                        actionSheetRow(
+                            title: "Chuyển đổi dịch vụ",
+                            subtitle: "Chọn dịch vụ mới, lưu lịch sử dịch vụ cũ",
+                            icon: "arrow.triangle.2.circlepath.circle.fill",
+                            color: FBTheme.blue
+                        ) {
+                            openInstallEditor(item, mode: .switchService)
+                        }
 
-                    actionSheetRow(
-                        title: "Thu hồi box",
-                        subtitle: "Chuyển trạng thái sang Thu hồi box",
-                        icon: "tray.and.arrow.up.fill",
-                        color: FBTheme.red
-                    ) {
-                        openInstallEditor(item, mode: .retrieve)
+                        actionSheetRow(
+                            title: "Chỉnh sửa thông tin",
+                            subtitle: "Sửa địa chỉ, phòng, MAC, dịch vụ, email, ghi chú",
+                            icon: "pencil.circle.fill",
+                            color: FBTheme.green
+                        ) {
+                            openInstallEditor(item, mode: .editInfo)
+                        }
+
+                        actionSheetRow(
+                            title: "Thu hồi box",
+                            subtitle: "Chuyển sang danh sách Đã thu hồi",
+                            icon: "tray.and.arrow.up.fill",
+                            color: FBTheme.red
+                        ) {
+                            openInstallEditor(item, mode: .retrieve)
+                        }
                     }
                 }
 
@@ -3661,6 +3670,11 @@ struct ContentView: View {
             updated.installedAt = .now
 
         case .switchService:
+            guard target.actionType != .retrieve else {
+                showEditBanner("Box đã thu hồi không thể chuyển dịch vụ.", style: .error)
+                showEditAlertDialog("Không thể chuyển dịch vụ", "Box này đã ở trạng thái Đã thu hồi.")
+                return
+            }
             guard editService != target.service else {
                 showEditBanner("Vui lòng chọn dịch vụ mới khác dịch vụ hiện tại.", style: .warning)
                 showEditAlertDialog("Chưa chọn dịch vụ mới", "Hãy chọn 1 dịch vụ khác \(target.service.rawValue) để chuyển đổi.")
@@ -3696,6 +3710,11 @@ struct ContentView: View {
         }
 
         store.updateInstallation(updated)
+        if updated.actionType == .retrieve {
+            installListBucket = .retrieved
+        } else if let targetBucket = InstallListBucket.allCases.first(where: { $0.serviceType == updated.service }) {
+            installListBucket = targetBucket
+        }
         editingInstallMode = nil
         editingInstallTarget = nil
         showNotice(
@@ -4075,6 +4094,106 @@ struct ContentView: View {
                 .background(FBTheme.inputBg)
                 .clipShape(RoundedRectangle(cornerRadius: 9))
         }
+    }
+
+    // MARK: - Nhật ký thay đổi Box (không bị xoá, xuất kèm Excel)
+
+    @ViewBuilder
+    private var installHistorySheet: some View {
+        ZStack {
+            LinearGradient(
+                colors: [FBTheme.canvas, FBTheme.canvasAccent, FBTheme.canvas],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            .ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Nhật ký thay đổi Box")
+                            .font(.system(size: 18, weight: .bold))
+                            .foregroundColor(FBTheme.textPrimary)
+                        Text("Lưu vĩnh viễn • tự động xuất kèm sheet NhatKy ThayDoi")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(FBTheme.textSecondary)
+                    }
+                    Spacer()
+                    Button { showInstallHistorySheet = false } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundColor(FBTheme.textSecondary)
+                            .frame(width: 30, height: 30)
+                            .background(FBTheme.inputBg)
+                            .clipShape(Circle())
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 18)
+                .padding(.bottom, 10)
+
+                if store.installationHistory.isEmpty {
+                    Spacer()
+                    VStack(spacing: 8) {
+                        Image(systemName: "clock.badge.questionmark")
+                            .font(.system(size: 28))
+                            .foregroundColor(FBTheme.textSecondary)
+                        Text("Chưa có lịch sử thay đổi nào.")
+                            .font(.system(size: 13))
+                            .foregroundColor(FBTheme.textSecondary)
+                    }
+                    Spacer()
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 8) {
+                            ForEach(store.installationHistory) { entry in
+                                let badgeColor: Color = entry.actionType == .newInstall ? FBTheme.green : (entry.actionType == .retrieve ? FBTheme.red : FBTheme.amber)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack(spacing: 6) {
+                                        Text(entry.actionType.rawValue)
+                                            .font(.system(size: 10, weight: .bold))
+                                            .foregroundColor(badgeColor)
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 3)
+                                            .background(badgeColor.opacity(0.14))
+                                            .clipShape(Capsule())
+                                        Text(entry.macAddress)
+                                            .font(.system(size: 12, weight: .bold, design: .monospaced))
+                                            .foregroundColor(FBTheme.textPrimary)
+                                        Spacer()
+                                        Text(entry.timestamp, style: .date)
+                                            .font(.system(size: 10.5))
+                                            .foregroundColor(FBTheme.textSecondary)
+                                    }
+                                    Text(entry.summary)
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundColor(FBTheme.textPrimary)
+                                    Text("\(entry.address)\(entry.room.map { " • Phòng \($0)" } ?? "")")
+                                        .font(.system(size: 11))
+                                        .foregroundColor(FBTheme.textSecondary)
+                                    if let note = entry.note, !note.isEmpty {
+                                        Text("Ghi chú: \(note)")
+                                            .font(.system(size: 11))
+                                            .foregroundColor(FBTheme.textSecondary)
+                                    }
+                                }
+                                .padding(10)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(FBTheme.card)
+                                .clipShape(RoundedRectangle(cornerRadius: 11))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 11)
+                                        .stroke(FBTheme.border, lineWidth: 0.9)
+                                )
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 24)
+                    }
+                }
+            }
+        }
+        .preferredColorScheme(isDarkMode ? .dark : .light)
     }
 
     // MARK: - Tab 6: Giới thiệu & Bản quyền (DTS@2026)

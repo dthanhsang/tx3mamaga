@@ -205,13 +205,29 @@ struct ADBMacro: Identifiable, Codable, Hashable {
     var command: String
 }
 
+struct InstallationHistoryEntry: Identifiable, Codable, Hashable {
+    var id: UUID = UUID()
+    var installationId: UUID
+    var timestamp: Date = .now
+    var actionType: InstallationActionType
+    var summary: String
+    var macAddress: String
+    var oldMacAddress: String?
+    var service: BoxServiceType
+    var previousService: BoxServiceType?
+    var address: String
+    var room: String?
+    var note: String?
+}
+
 struct BoxBackupPayload: Codable {
     var app: String = "DTS ADB"
-    var version: Int = 3
+    var version: Int = 4
     var exportedAt: Date = .now
     var boxes: [AndroidBox]
     var macros: [ADBMacro]?
     var installations: [BoxInstallation]?
+    var installationHistory: [InstallationHistoryEntry]?
 }
 
 struct CommandEntry: Identifiable {
