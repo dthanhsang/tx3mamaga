@@ -218,6 +218,7 @@ struct InstallationHistoryEntry: Identifiable, Codable, Hashable {
     var address: String
     var room: String?
     var note: String?
+    var updatedBy: String?
 }
 
 struct BoxBackupPayload: Codable {

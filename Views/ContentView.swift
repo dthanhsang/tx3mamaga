@@ -90,6 +90,7 @@ private enum PowerAction: String, Identifiable {
 private enum InstallSubTab: String, CaseIterable, Identifiable {
     case form = "Nhập mới"
     case list = "Danh sách"
+    case team = "Nhóm"
 
     var id: String { rawValue }
 }
@@ -250,6 +251,7 @@ struct ContentView: View {
     @StateObject private var scanner = NetworkScanner()
     @StateObject private var adb = ADBService()
     @StateObject private var locationService = LocationService()
+    @StateObject private var teamSync = FirebaseTeamSync()
 
     @AppStorage("adbbox.darkMode") private var isDarkMode = false
     @State private var showAPKImporter = false
@@ -291,6 +293,8 @@ struct ContentView: View {
     @State private var showEditAlert = false
     @State private var installListBucket: InstallListBucket = .international
     @State private var showInstallHistorySheet = false
+    @State private var teamNameInput = ""
+    @State private var teamCodeInput = ""
     @State private var searchText = ""
 
     @State private var commandText = "getprop ro.product.model"
@@ -501,6 +505,14 @@ struct ContentView: View {
                 } else {
                     adb.log(.info, "Sẵn sàng. Dải mặc định: \(scanner.subnetPrefix).x.")
                 }
+            }
+            store.currentActorName = teamSync.effectiveActorName
+            teamSync.setAutoFlushHandler { [weak store] in
+                guard let store else { return }
+                _ = await teamSync.syncNow(store: store, silent: true)
+            }
+            if teamSync.isConfigured && teamSync.isInTeam {
+                Task { _ = await teamSync.syncNow(store: store, silent: true) }
             }
             Task { _ = await locationService.requestCurrentLocation() }
         }
@@ -3013,7 +3025,12 @@ struct ContentView: View {
     }
 
     private func commitInstallation(_ item: BoxInstallation) {
+        store.currentActorName = teamSync.effectiveActorName
         store.addInstallation(item)
+        if teamSync.isInTeam {
+            teamSync.markPendingSync()
+            Task { _ = await teamSync.syncNow(store: store, silent: true) }
+        }
         installRoom = ""
         installMAC = ""
         installOldMAC = ""
@@ -3098,8 +3115,10 @@ struct ContentView: View {
 
         if installSubTab == .form {
             installFormSection
-        } else {
+        } else if installSubTab == .list {
             installListAndExportSection
+        } else {
+            teamSyncCard
         }
     }
 
@@ -3817,7 +3836,12 @@ struct ContentView: View {
             updated.note = trimmedNote.isEmpty ? nil : trimmedNote
         }
 
+        store.currentActorName = teamSync.effectiveActorName
         store.updateInstallation(updated)
+        if teamSync.isInTeam {
+            teamSync.markPendingSync()
+            Task { _ = await teamSync.syncNow(store: store, silent: true) }
+        }
         if updated.actionType == .retrieve {
             installListBucket = .retrieved
         } else if let targetBucket = InstallListBucket.allCases.first(where: { $0.serviceType == updated.service }) {
@@ -4279,6 +4303,11 @@ struct ContentView: View {
                                     Text("\(entry.address)\(entry.room.map { " • Phòng \($0)" } ?? "")")
                                         .font(.system(size: 11))
                                         .foregroundColor(FBTheme.textSecondary)
+                                    if let by = entry.updatedBy, !by.isEmpty {
+                                        Text("Người thao tác: \(by)")
+                                            .font(.system(size: 10.5, weight: .semibold))
+                                            .foregroundColor(FBTheme.blue)
+                                    }
                                     if let note = entry.note, !note.isEmpty {
                                         Text("Ghi chú: \(note)")
                                             .font(.system(size: 11))
@@ -4302,6 +4331,227 @@ struct ContentView: View {
             }
         }
         .preferredColorScheme(isDarkMode ? .dark : .light)
+    }
+
+    // MARK: - Tab con Nhóm trong Lắp đặt (mã 6 chữ số, tạo nhiều nhóm, khoá khi đã vào 1 nhóm)
+
+    @ViewBuilder
+    private var teamSyncCard: some View {
+        // Nhóm đang hoạt động (nếu đã vào / đang mở)
+        if teamSync.isInTeam {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 6) {
+                    Image(systemName: "person.3.fill")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(FBTheme.green)
+                    Text("Nhóm hiện tại: \(teamSync.teamName)")
+                        .font(.system(size: 14.5, weight: .bold))
+                        .foregroundColor(FBTheme.textPrimary)
+                        .lineLimit(1)
+                    Spacer()
+                    Text(teamSync.isOwner ? "Trưởng nhóm" : "Thành viên")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(teamSync.isOwner ? FBTheme.amber : FBTheme.blue)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background((teamSync.isOwner ? FBTheme.amber : FBTheme.blue).opacity(0.14))
+                        .clipShape(Capsule())
+                }
+
+                HStack(spacing: 8) {
+                    Text("Mã nhóm (6 số): \(teamSync.teamCode)")
+                        .font(.system(size: 13.5, weight: .bold, design: .monospaced))
+                        .foregroundColor(FBTheme.blue)
+                    Button {
+                        UIPasteboard.general.string = teamSync.teamCode
+                        showToast("Đã copy mã nhóm: \(teamSync.teamCode)", style: .success)
+                    } label: {
+                        Image(systemName: "doc.on.doc.fill")
+                            .font(.system(size: 12))
+                            .foregroundColor(FBTheme.blue)
+                    }
+                    Spacer()
+                    Circle()
+                        .fill(teamSync.isOnline ? FBTheme.green : FBTheme.amber)
+                        .frame(width: 7, height: 7)
+                    Text(teamSync.isOnline ? "Online" : "Offline")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(teamSync.isOnline ? FBTheme.green : FBTheme.amber)
+                }
+                .padding(9)
+                .background(FBTheme.blueSoft)
+                .clipShape(RoundedRectangle(cornerRadius: 9))
+
+                HStack(spacing: 6) {
+                    Image(systemName: "lock.fill")
+                        .font(.system(size: 11))
+                        .foregroundColor(FBTheme.amber)
+                    Text("Bạn đang ở trong 1 nhóm nên tạm khoá vào nhóm khác. Hãy Rời nhóm nếu muốn đổi sang nhóm khác.")
+                        .font(.system(size: 11))
+                        .foregroundColor(FBTheme.textSecondary)
+                }
+
+                Text(teamSync.hasPendingSync ? "Có thay đổi chưa đẩy — sẽ tự đồng bộ khi có mạng." : teamSync.lastSyncText)
+                    .font(.system(size: 11))
+                    .foregroundColor(FBTheme.textSecondary)
+
+                HStack(spacing: 8) {
+                    Button {
+                        Task {
+                            let (ok, msg) = await teamSync.syncNow(store: store, silent: false)
+                            showToast(msg, style: ok ? .success : .warning)
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            if teamSync.isSyncing {
+                                ProgressView().tint(.white).scaleEffect(0.75)
+                            } else {
+                                Image(systemName: "arrow.triangle.2.circlepath")
+                            }
+                            Text(teamSync.isSyncing ? "Đang đồng bộ…" : "Đồng bộ ngay")
+                        }
+                        .font(.system(size: 12.5, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(FBTheme.blue)
+                        .clipShape(RoundedRectangle(cornerRadius: 9))
+                    }
+                    .disabled(teamSync.isSyncing)
+
+                    Button {
+                        teamSync.leaveTeam()
+                        showToast("Đã rời nhóm (dữ liệu trên máy vẫn giữ nguyên)", style: .info)
+                    } label: {
+                        Text("Rời nhóm")
+                            .font(.system(size: 12.5, weight: .bold))
+                            .foregroundColor(FBTheme.red)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9)
+                            .background(FBTheme.redSoft)
+                            .clipShape(RoundedRectangle(cornerRadius: 9))
+                    }
+                }
+            }
+            .fbCardStyle()
+        } else {
+            // Vào nhóm bằng mã 6 chữ số (chỉ hiện khi chưa ở nhóm nào)
+            VStack(alignment: .leading, spacing: 8) {
+                Label("Vào nhóm bằng mã 6 chữ số", systemImage: "person.badge.plus")
+                    .font(.system(size: 14.5, weight: .bold))
+                    .foregroundColor(FBTheme.textPrimary)
+
+                Text("Nhập mã mời 6 số do Trưởng nhóm gửi để xem và cập nhật chung 5 danh sách Box & Nhật ký thay đổi.")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(FBTheme.textSecondary)
+
+                HStack(spacing: 8) {
+                    TextField("VD: 482915", text: $teamCodeInput)
+                        .font(.system(size: 14, weight: .bold, design: .monospaced))
+                        .keyboardType(.numberPad)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 9)
+                        .background(FBTheme.inputBg)
+                        .clipShape(RoundedRectangle(cornerRadius: 9))
+                    Button {
+                        Task {
+                            let (ok, msg) = await teamSync.joinTeam(code: teamCodeInput, store: store)
+                            if ok { teamCodeInput = "" }
+                            showNotice(ok ? "Đã vào nhóm" : "Không vào được nhóm", msg, style: ok ? .success : .error)
+                        }
+                    } label: {
+                        Text("Vào nhóm")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .background(FBTheme.blue)
+                            .clipShape(RoundedRectangle(cornerRadius: 9))
+                    }
+                    .disabled(teamSync.isSyncing)
+                }
+            }
+            .fbCardStyle()
+        }
+
+        // Tạo nhóm mới (luôn cho phép tạo nhiều nhóm!)
+        VStack(alignment: .leading, spacing: 8) {
+            Label("Tạo nhóm mới (mã 6 chữ số)", systemImage: "plus.circle.fill")
+                .font(.system(size: 14.5, weight: .bold))
+                .foregroundColor(FBTheme.textPrimary)
+
+            Text("Bạn có thể tạo nhiều nhóm riêng biệt cho từng dự án hoặc khu vực. Dữ liệu mỗi nhóm được lưu riêng trên Firebase (dạng bảng boxes & history dễ xem).")
+                .font(.system(size: 11.5))
+                .foregroundColor(FBTheme.textSecondary)
+
+            HStack(spacing: 8) {
+                TextField("Tên nhóm (VD: Đội Hà Nội 1)", text: $teamNameInput)
+                    .font(.system(size: 13))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 9)
+                    .background(FBTheme.inputBg)
+                    .clipShape(RoundedRectangle(cornerRadius: 9))
+                Button {
+                    Task {
+                        let (ok, msg) = await teamSync.createTeam(name: teamNameInput, store: store)
+                        if ok { teamNameInput = "" }
+                        showNotice(ok ? "Đã tạo nhóm mới" : "Chưa tạo được nhóm", msg, style: ok ? .success : .error)
+                    }
+                } label: {
+                    Text("Tạo nhóm")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(FBTheme.green)
+                        .clipShape(RoundedRectangle(cornerRadius: 9))
+                }
+                .disabled(teamSync.isSyncing)
+            }
+        }
+        .fbCardStyle()
+
+        // Danh sách các nhóm đã tạo trên máy này (nếu có)
+        if !teamSync.ownedTeams.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                Label("Các nhóm bạn đã tạo (\(teamSync.ownedTeams.count))", systemImage: "folder.fill")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundColor(FBTheme.textPrimary)
+
+                ForEach(teamSync.ownedTeams) { info in
+                    let active = info.code == teamSync.teamCode
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(info.name)
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundColor(FBTheme.textPrimary)
+                            Text("Mã: \(info.code) • PIN quản trị: \(info.adminPin)")
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .foregroundColor(FBTheme.textSecondary)
+                        }
+                        Spacer()
+                        Button {
+                            Task {
+                                let (ok, msg) = await teamSync.switchToOwnedTeam(info, store: store)
+                                showToast(msg, style: ok ? .success : .warning)
+                            }
+                        } label: {
+                            Text(active ? "Đang mở" : "Mở nhóm")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(active ? FBTheme.green : FBTheme.blue)
+                                .clipShape(Capsule())
+                        }
+                    }
+                    .padding(9)
+                    .background(FBTheme.inputBg.opacity(0.65))
+                    .clipShape(RoundedRectangle(cornerRadius: 9))
+                }
+            }
+            .fbCardStyle()
+        }
     }
 
     // MARK: - Tab 6: Giới thiệu & Bản quyền (DTS@2026)
@@ -4368,16 +4618,79 @@ struct ContentView: View {
         }
         .fbCardStyle()
 
-        VStack(alignment: .leading, spacing: 8) {
-            Label("Tính năng nổi bật", systemImage: "sparkles")
+        // Tên hiển thị & Cấu hình Firebase (dts-1f1a8)
+        VStack(alignment: .leading, spacing: 10) {
+            Label("Cài đặt & Tên hiển thị", systemImage: "gearshape.fill")
                 .font(.system(size: 15, weight: .bold))
                 .foregroundColor(FBTheme.textPrimary)
 
-            aboutFeatureRow(icon: "wifi", color: FBTheme.blue, title: "Quét LAN & ADB thuần Swift", desc: "Kết nối nhanh, không phụ thuộc thư viện ngoài, hỗ trợ đa luồng 1 socket TCP.")
-            aboutFeatureRow(icon: "barcode", color: FBTheme.green, title: "Nhận diện MAC & giữ tên bền vững", desc: "Tự lấy MAC làm tên mặc định, lưu vĩnh viễn khi đổi tên và không mất Box cũ khi đổi mạng.")
-            aboutFeatureRow(icon: "square.grid.2x2.fill", color: FBTheme.blue, title: "Quản lý APK & Ứng dụng", desc: "Tách riêng ứng dụng cài đặt và hệ thống; thông báo nổi & bảng kết quả cho mọi thao tác.")
-            aboutFeatureRow(icon: "wrench.and.screwdriver.fill", color: FBTheme.amber, title: "Quản lý Lắp đặt & Quét OCR MAC", desc: "Chụp ảnh nhãn tự điền MAC, chọn 4 dịch vụ, lưu GPS & xuất Excel riêng biệt.")
-            aboutFeatureRow(icon: "map.fill", color: FBTheme.green, title: "Bản đồ kép & Sao lưu JSON", desc: "Hiển thị riêng hoặc gộp chung điểm ADB và Lắp đặt; sao lưu khôi phục dễ dàng khi xoá app.")
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Tên hiển thị của bạn (ghi vào nhật ký nhóm)")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundColor(FBTheme.textSecondary)
+                TextField("VD: Anh Tuấn - Kỹ thuật", text: $teamSync.displayName)
+                    .font(.system(size: 13))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(FBTheme.inputBg)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .onChange(of: teamSync.displayName) { _ in
+                        store.currentActorName = teamSync.effectiveActorName
+                    }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Firebase Project ID")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundColor(FBTheme.textSecondary)
+                TextField("dts-1f1a8", text: $teamSync.projectId)
+                    .font(.system(size: 13, design: .monospaced))
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(FBTheme.inputBg)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Firebase Web API Key (dán 1 lần)")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundColor(FBTheme.textSecondary)
+                SecureField("AIzaSy…", text: $teamSync.webAPIKey)
+                    .font(.system(size: 13, design: .monospaced))
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(FBTheme.inputBg)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(teamSync.isConfigured ? FBTheme.green : FBTheme.amber)
+                    .frame(width: 7, height: 7)
+                Text(teamSync.isConfigured ? "Đã cấu hình Firebase (\(teamSync.projectId)) — tự đồng bộ khi có mạng." : "Chưa dán Web API Key — dữ liệu vẫn lưu an toàn trên máy.")
+                    .font(.system(size: 11))
+                    .foregroundColor(FBTheme.textSecondary)
+            }
+        }
+        .fbCardStyle()
+
+        VStack(alignment: .leading, spacing: 8) {
+            Label("Tính năng nổi bật (DTS ADB 6.6)", systemImage: "sparkles")
+                .font(.system(size: 15, weight: .bold))
+                .foregroundColor(FBTheme.textPrimary)
+
+            aboutFeatureRow(icon: "personalhotspot", color: FBTheme.green, title: "Quét LAN & Tự nhận diện Hotspot / Wi-Fi", desc: "Tự phân biệt iPhone phát Hotspot (quét siêu nhanh 13 IP 172.20.10.2–14), bắt Wi-Fi (en0) hay 4G/5G; kết nối ADB thuần Swift 1 socket TCP.")
+            aboutFeatureRow(icon: "barcode", color: FBTheme.blue, title: "Nhận diện MAC & giữ tên bền vững", desc: "Tự lấy MAC làm tên mặc định, lưu vĩnh viễn khi đổi tên và không mất Box cũ khi đổi mạng.")
+            aboutFeatureRow(icon: "terminal.fill", color: FBTheme.blue, title: "Lệnh, Công cụ & Quản lý Ứng dụng", desc: "Chẩn đoán CPU/RAM/bộ nhớ, nguồn & Recovery, đồng bộ giờ từ iPhone, cài nhiều APK 1 lúc, tách app Cài đặt và Hệ thống.")
+            aboutFeatureRow(icon: "square.grid.2x2.fill", color: FBTheme.amber, title: "Tab Tiện ích riêng", desc: "Tải & cài 1 chạm tvOS / tvMacOS Launcher (hỗ trợ Android 7.0+), đổi Launcher mặc định (dò chuẩn trước khi tắt gốc) & CleanYourTV.")
+            aboutFeatureRow(icon: "wrench.and.screwdriver.fill", color: FBTheme.green, title: "Lắp đặt 5 danh sách & Nhật ký vĩnh viễn", desc: "Chia riêng 4 dịch vụ (Quốc tế, Nhật, Newhome, Sakura) + Đã thu hồi (khoá chuyển DV), quét OCR MAC, đổi MAC/chuyển DV trực tiếp bằng Liquid Glass sheet.")
+            aboutFeatureRow(icon: "location.fill", color: FBTheme.blue, title: "GPS tiếng Việt chi tiết", desc: "Tự lấy đầy đủ số nhà, ngõ/đường, phường/xã, quận/huyện theo định dạng Việt Nam.")
+            aboutFeatureRow(icon: "icloud.and.arrow.up.fill", color: FBTheme.green, title: "Đồng bộ Nhóm Firebase (không cần login)", desc: "Lưu kép Local + Cloud chỉ riêng phần Lắp đặt & Nhật ký, tự đẩy khi có mạng, tách nhóm bằng mã mời & gắn tên người thao tác.")
+            aboutFeatureRow(icon: "doc.richtext.fill", color: FBTheme.amber, title: "Excel .xlsx đa sheet & Bản đồ kép", desc: "Xuất Excel thật gồm Báo cáo ADB, Lắp đặt, NhatKy ThayDoi & ThongKe (lọc tới 1 năm / tuỳ chỉnh), bản đồ kép & sao lưu JSON v4.")
         }
         .fbCardStyle()
 

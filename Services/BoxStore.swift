@@ -20,6 +20,7 @@ final class BoxStore: ObservableObject {
     @Published private(set) var macros: [ADBMacro] = []
     @Published private(set) var installations: [BoxInstallation] = []
     @Published private(set) var installationHistory: [InstallationHistoryEntry] = []
+    var currentActorName: String = "Kỹ thuật viên"
 
     private let boxesKey = "adbbox.saved-boxes.v1"
     private let macrosKey = "adbbox.saved-macros.v1"
@@ -385,7 +386,8 @@ final class BoxStore: ObservableObject {
             previousService: overridePrevService,
             address: item.address,
             room: item.room,
-            note: item.note
+            note: item.note,
+            updatedBy: currentActorName
         )
         installationHistory.insert(entry, at: 0)
         persistHistoryToDefaults()
@@ -393,6 +395,28 @@ final class BoxStore: ObservableObject {
 
     func removeInstallation(_ item: BoxInstallation) {
         installations.removeAll { $0.id == item.id }
+        persistInstallations()
+    }
+
+    func mergeFromCloud(installations remoteInst: [BoxInstallation], history remoteHist: [InstallationHistoryEntry]) {
+        var instMap = Dictionary(uniqueKeysWithValues: installations.map { ($0.id, $0) })
+        for r in remoteInst {
+            if let existing = instMap[r.id] {
+                if r.installedAt >= existing.installedAt {
+                    instMap[r.id] = r
+                }
+            } else {
+                instMap[r.id] = r
+            }
+        }
+        installations = instMap.values.sorted { $0.installedAt > $1.installedAt }
+
+        var histMap = Dictionary(uniqueKeysWithValues: installationHistory.map { ($0.id, $0) })
+        for h in remoteHist {
+            histMap[h.id] = h
+        }
+        installationHistory = histMap.values.sorted { $0.timestamp > $1.timestamp }
+        persistHistoryToDefaults()
         persistInstallations()
     }
 
@@ -762,7 +786,7 @@ final class BoxStore: ObservableObject {
         let formatter = DateFormatter()
         formatter.dateFormat = "dd/MM/yyyy HH:mm"
         let list = history(in: range, customStart: customStart, customEnd: customEnd)
-        let headers = ["STT", "Thời gian", "Loại tác vụ", "Chi tiết thay đổi", "MAC hiện tại", "MAC cũ", "Dịch vụ hiện tại", "Dịch vụ cũ", "Địa chỉ", "Phòng", "Ghi chú"]
+        let headers = ["STT", "Thời gian", "Loại tác vụ", "Chi tiết thay đổi", "MAC hiện tại", "MAC cũ", "Dịch vụ hiện tại", "Dịch vụ cũ", "Địa chỉ", "Phòng", "Ghi chú", "Người thao tác"]
         let rows: [[XLSXExporter.Cell]] = list.enumerated().map { idx, h in
             let style = h.actionType == .newInstall ? 2 : (h.actionType == .retrieve ? 3 : 4)
             return [
@@ -776,10 +800,11 @@ final class BoxStore: ObservableObject {
                 XLSXExporter.Cell(h.previousService?.rawValue ?? ""),
                 XLSXExporter.Cell(h.address),
                 XLSXExporter.Cell(h.room ?? ""),
-                XLSXExporter.Cell(h.note ?? "")
+                XLSXExporter.Cell(h.note ?? ""),
+                XLSXExporter.Cell(h.updatedBy ?? "")
             ]
         }
-        let widths: [Double] = [6, 18, 18, 30, 20, 20, 20, 20, 34, 10, 26]
+        let widths: [Double] = [6, 18, 18, 30, 20, 20, 20, 20, 34, 10, 26, 18]
         return XLSXExporter.SheetSpec(name: "NhatKy ThayDoi", headers: headers, rows: rows, columnWidths: widths)
     }
 
