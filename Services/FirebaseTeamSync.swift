@@ -2,6 +2,14 @@ import Foundation
 import Combine
 import Network
 
+struct TeamMember: Identifiable, Codable, Hashable {
+    var id: String { uid }
+    let uid: String
+    let displayName: String
+    let isOwner: Bool
+    let joinedAt: Date
+}
+
 struct OwnedTeamInfo: Identifiable, Codable, Hashable {
     var id: String { code }
     let code: String
@@ -32,6 +40,8 @@ final class FirebaseTeamSync: ObservableObject {
     @Published private(set) var isOwner: Bool
     @Published private(set) var adminPin: String
     @Published private(set) var ownedTeams: [OwnedTeamInfo] = []
+    @Published private(set) var members: [TeamMember] = []
+    private var kickedUids: [String] = []
     @Published private(set) var uid: String
     @Published private(set) var isOnline = false
     @Published private(set) var isSyncing = false
@@ -214,6 +224,8 @@ final class FirebaseTeamSync: ObservableObject {
             teamName = cleanName
             isOwner = true
             adminPin = pin
+            members = [TeamMember(uid: uid, displayName: effectiveActorName, isOwner: true, joinedAt: .now)]
+            kickedUids = []
             saveTeamMeta()
 
             let (ok, msg) = await pushSnapshotInternal(store: store, createNew: true)
@@ -276,13 +288,21 @@ final class FirebaseTeamSync: ObservableObject {
             }
 
             let parsed = try Self.parseTeamDocument(data)
+            if parsed.kickedUids.contains(uid) {
+                return (false, "Bạn đã bị trưởng nhóm mời ra khỏi nhóm \(cleanCode).")
+            }
             teamCode = cleanCode
             teamName = parsed.teamName.isEmpty ? "Nhóm \(cleanCode)" : parsed.teamName
             isOwner = (parsed.ownerUid == uid) || ownedTeams.contains(where: { $0.code == cleanCode })
             if !isOwner { adminPin = "" }
+            kickedUids = parsed.kickedUids
+            var mergedMembers = parsed.members.filter { $0.uid != uid }
+            mergedMembers.append(TeamMember(uid: uid, displayName: effectiveActorName, isOwner: isOwner, joinedAt: .now))
+            members = mergedMembers.sorted { ($0.isOwner ? 0 : 1) < ($1.isOwner ? 0 : 1) }
             saveTeamMeta()
 
             store.mergeFromCloud(installations: parsed.installations, history: parsed.history)
+            _ = await pushSnapshotInternal(store: store, createNew: false)
             clearPendingSync()
             updateTimestampText("Đã vào nhóm & đồng bộ lúc")
             return (true, "Đã vào nhóm \"\(teamName)\" (\(cleanCode))!\nĐã tải \(parsed.installations.count) box & \(parsed.history.count) nhật ký.")
@@ -317,6 +337,9 @@ final class FirebaseTeamSync: ObservableObject {
         teamName = ""
         isOwner = false
         adminPin = ""
+        members = []
+        kickedUids = []
+        lastRemoteUpdatedAt = ""
         clearPendingSync()
         lastSyncText = "Chưa tham gia nhóm"
         saveTeamMeta()
@@ -350,11 +373,20 @@ final class FirebaseTeamSync: ObservableObject {
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
               let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
               let parsed = try? Self.parseTeamDocument(data) else { return }
-        let remoteMarker = "\(parsed.updatedAt)|\(parsed.installations.count)|\(parsed.history.count)"
+        if !uid.isEmpty && parsed.kickedUids.contains(uid) {
+            leaveTeam()
+            lastError = "Bạn đã bị trưởng nhóm mời ra khỏi nhóm."
+            return
+        }
+        let remoteMarker = "\(parsed.updatedAt)|\(parsed.installations.count)|\(parsed.history.count)|\(parsed.members.count)|\(parsed.kickedUids.count)"
         guard remoteMarker != lastRemoteUpdatedAt else { return }
         lastRemoteUpdatedAt = remoteMarker
         if !parsed.teamName.isEmpty { teamName = parsed.teamName }
         isOwner = (parsed.ownerUid == uid) || isOwner
+        if !parsed.members.isEmpty {
+            members = parsed.members.sorted { ($0.isOwner ? 0 : 1) < ($1.isOwner ? 0 : 1) }
+        }
+        kickedUids = parsed.kickedUids
         store.mergeFromCloud(installations: parsed.installations, history: parsed.history)
         updateTimestampText("Tự cập nhật lúc")
         saveTeamMeta()
@@ -388,7 +420,9 @@ final class FirebaseTeamSync: ObservableObject {
                 "capNhatLuc": ["stringValue": nowReadable],
                 "nguoiCapNhat": ["stringValue": effectiveActorName],
                 "installationsJson": ["stringValue": instStr],
-                "historyJson": ["stringValue": histStr]
+                "historyJson": ["stringValue": histStr],
+                "membersJson": ["stringValue": String(data: (try? encoder.encode(members)) ?? Data("[]".utf8), encoding: .utf8) ?? "[]"],
+                "kickedUidsJson": ["stringValue": String(data: (try? JSONEncoder().encode(kickedUids)) ?? Data("[]".utf8), encoding: .utf8) ?? "[]"]
             ]
             if createNew && !adminPin.isEmpty {
                 fields["adminPin"] = ["stringValue": adminPin]
@@ -516,6 +550,8 @@ final class FirebaseTeamSync: ObservableObject {
         let updatedAt: String
         let installations: [BoxInstallation]
         let history: [InstallationHistoryEntry]
+        let members: [TeamMember]
+        let kickedUids: [String]
     }
 
     private static func parseTeamDocument(_ data: Data) throws -> ParsedTeam {
@@ -532,13 +568,34 @@ final class FirebaseTeamSync: ObservableObject {
         let histData = Data(str("historyJson").utf8)
         let inst = (try? decoder.decode([BoxInstallation].self, from: instData)) ?? []
         let hist = (try? decoder.decode([InstallationHistoryEntry].self, from: histData)) ?? []
+        let memData = Data(str("membersJson").utf8)
+        let kickData = Data(str("kickedUidsJson").utf8)
+        let mems = (try? decoder.decode([TeamMember].self, from: memData)) ?? []
+        let kicked = (try? JSONDecoder().decode([String].self, from: kickData)) ?? []
         return ParsedTeam(
             teamName: str("teamName"),
             ownerUid: str("ownerUid"),
             updatedAt: str("capNhatLuc"),
             installations: inst,
-            history: hist
+            history: hist,
+            members: mems,
+            kickedUids: kicked
         )
+    }
+
+    func kickMember(_ member: TeamMember, store: BoxStore) async -> (Bool, String) {
+        guard isInTeam else { return (false, "Chưa tham gia nhóm.") }
+        guard isOwner else { return (false, "Chỉ Trưởng nhóm mới có quyền kích thành viên.") }
+        guard !member.isOwner && member.uid != uid else { return (false, "Không thể kích Trưởng nhóm.") }
+        isSyncing = true
+        defer { isSyncing = false }
+        members.removeAll { $0.uid == member.uid }
+        if !kickedUids.contains(member.uid) { kickedUids.append(member.uid) }
+        let (ok, msg) = await pushSnapshotInternal(store: store, createNew: false)
+        if ok {
+            return (true, "Đã mời \(member.displayName) ra khỏi nhóm.")
+        }
+        return (false, msg)
     }
 
     private enum SyncError: LocalizedError {

@@ -4449,6 +4449,57 @@ struct ContentView: View {
                 }
             }
             .fbCardStyle()
+
+            // Danh sách thành viên nhóm (Trưởng nhóm có quyền kích thành viên khác)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "person.2.fill")
+                        .font(.system(size: 13.5, weight: .bold))
+                        .foregroundColor(FBTheme.blue)
+                    Text("Thành viên nhóm (\(teamSync.members.count))")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(FBTheme.textPrimary)
+                    Spacer()
+                }
+
+                if teamSync.members.isEmpty {
+                    Text("Chưa tải được danh sách thành viên — bấm Đồng bộ ngay để cập nhật.")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(FBTheme.textSecondary)
+                } else {
+                    ForEach(teamSync.members) { member in
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(member.displayName + (member.uid == teamSync.uid ? " (Bạn)" : ""))
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundColor(FBTheme.textPrimary)
+                                Text(member.isOwner ? "Trưởng nhóm" : "Thành viên")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundColor(member.isOwner ? FBTheme.amber : FBTheme.blue)
+                            }
+                            Spacer()
+                            if teamSync.isOwner && !member.isOwner && member.uid != teamSync.uid {
+                                Button {
+                                    Task {
+                                        let (ok, msg) = await teamSync.kickMember(member, store: store)
+                                        showToast(msg, style: ok ? .success : .error)
+                                    }
+                                } label: {
+                                    Text("Kích")
+                                        .font(.system(size: 11.5, weight: .bold))
+                                        .foregroundColor(FBTheme.red)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 6)
+                                        .background(FBTheme.redSoft)
+                                        .clipShape(Capsule())
+                                }
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+            }
+            .fbCardStyle()
         } else {
             // Vào nhóm bằng mã 6 chữ số (chỉ hiện khi chưa ở nhóm nào)
             VStack(alignment: .leading, spacing: 8) {
