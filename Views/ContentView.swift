@@ -253,6 +253,15 @@ struct ContentView: View {
     @State private var editRoom = ""
     @State private var editEmail = ""
     @State private var editNote = ""
+    @State private var editBanner: ToastBanner?
+    @State private var editBannerTask: Task<Void, Never>?
+    @State private var editIsScanningMAC = false
+    @State private var editIsFetchingADB = false
+    @State private var showEditCameraPicker = false
+    @State private var showEditPhotoPicker = false
+    @State private var editAlertTitle = ""
+    @State private var editAlertMessage = ""
+    @State private var showEditAlert = false
     @State private var searchText = ""
 
     @State private var commandText = "getprop ro.product.model"
@@ -432,6 +441,12 @@ struct ContentView: View {
 
             bottomDock
 
+            if let actionItem = selectedInstallForAction {
+                installActionSheetOverlay(item: actionItem)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+                    .zIndex(80)
+            }
+
             if let toast = toastItem {
                 VStack {
                     toastBannerView(toast)
@@ -444,6 +459,7 @@ struct ContentView: View {
             }
         }
         .animation(.spring(response: 0.3, dampingFraction: 0.85), value: toastItem)
+        .animation(.spring(response: 0.28, dampingFraction: 0.86), value: selectedInstallForAction?.id)
         .ignoresSafeArea(.container, edges: .bottom)
         .preferredColorScheme(isDarkMode ? .dark : .light)
         .onAppear {
@@ -558,36 +574,6 @@ struct ContentView: View {
             }
         } message: {
             Text(pendingPowerAction?.detail ?? "")
-        }
-        .confirmationDialog(
-            selectedInstallForAction.map { "\($0.macAddress) • \($0.service.rawValue)" } ?? "Thao tác với Box",
-            isPresented: Binding(
-                get: { selectedInstallForAction != nil },
-                set: { if !$0 { selectedInstallForAction = nil } }
-            ),
-            titleVisibility: .visible
-        ) {
-            if let item = selectedInstallForAction {
-                Button(InstallEditMode.replaceFaulty.rawValue) {
-                    openInstallEditor(item, mode: .replaceFaulty)
-                }
-                Button(InstallEditMode.switchService.rawValue) {
-                    openInstallEditor(item, mode: .switchService)
-                }
-                Button(InstallEditMode.editInfo.rawValue) {
-                    openInstallEditor(item, mode: .editInfo)
-                }
-                Button(InstallEditMode.retrieve.rawValue, role: .destructive) {
-                    openInstallEditor(item, mode: .retrieve)
-                }
-                Button("Hủy", role: .cancel) {
-                    selectedInstallForAction = nil
-                }
-            }
-        } message: {
-            if let item = selectedInstallForAction {
-                Text("\(item.address)\(item.room.map { " • Phòng \($0)" } ?? "")")
-            }
         }
         .sheet(item: $editingInstallMode, onDismiss: { editingInstallTarget = nil }) { mode in
             if let target = editingInstallTarget {
@@ -990,17 +976,34 @@ struct ContentView: View {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(
                         LinearGradient(
-                            colors: [Color(red: 0.094, green: 0.467, blue: 0.949), Color(red: 0.051, green: 0.373, blue: 0.820)],
-                            startPoint: .top,
-                            endPoint: .bottom
+                            colors: [Color(red: 0.04, green: 0.11, blue: 0.14), Color.black],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
                         )
                     )
                     .frame(width: 38, height: 38)
-                    .shadow(color: FBTheme.blue.opacity(0.28), radius: 5, x: 0, y: 2)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .stroke(
+                                LinearGradient(
+                                    colors: [Color(red: 0.15, green: 0.90, blue: 0.60), FBTheme.blue],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                ),
+                                lineWidth: 1.4
+                            )
+                    )
+                    .shadow(color: Color(red: 0.15, green: 0.90, blue: 0.60).opacity(0.25), radius: 6, x: 0, y: 2)
                 Text("DTS")
-                    .font(.system(size: 12.5, weight: .heavy, design: .rounded))
-                    .foregroundColor(.white)
-                    .tracking(-0.3)
+                    .font(.system(size: 12.5, weight: .black, design: .rounded))
+                    .foregroundStyle(
+                        LinearGradient(
+                            colors: [.white, Color(red: 0.25, green: 0.95, blue: 0.68)],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                    )
+                    .tracking(-0.2)
             }
 
             VStack(alignment: .leading, spacing: 1) {
@@ -3425,9 +3428,206 @@ struct ContentView: View {
         }
     }
 
+    // MARK: - Liquid Glass Action Sheet (Mẫu 2) & Edit Modal (Mẫu 1)
+
+    @ViewBuilder
+    private func installActionSheetOverlay(item: BoxInstallation) -> some View {
+        ZStack(alignment: .bottom) {
+            Color.black.opacity(isDarkMode ? 0.55 : 0.34)
+                .ignoresSafeArea()
+                .onTapGesture {
+                    selectedInstallForAction = nil
+                }
+
+            VStack(spacing: 12) {
+                Capsule()
+                    .fill(FBTheme.textSecondary.opacity(0.45))
+                    .frame(width: 40, height: 4)
+                    .padding(.top, 2)
+
+                VStack(spacing: 3) {
+                    Text("Thiết bị: \(item.macAddress)")
+                        .font(.system(size: 15.5, weight: .bold, design: .monospaced))
+                        .foregroundColor(FBTheme.textPrimary)
+                    Text("\(item.service.rawValue) • \(item.address)\(item.room.map { " • Phòng \($0)" } ?? "")")
+                        .font(.system(size: 12))
+                        .foregroundColor(FBTheme.textSecondary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.center)
+                }
+                .padding(.horizontal, 6)
+
+                VStack(spacing: 8) {
+                    actionSheetRow(
+                        title: "Thay thế box lỗi (đổi MAC)",
+                        subtitle: "Đổi sang MAC mới, tự lưu lại MAC cũ",
+                        icon: "arrow.left.arrow.right.circle.fill",
+                        color: FBTheme.amber
+                    ) {
+                        openInstallEditor(item, mode: .replaceFaulty)
+                    }
+
+                    actionSheetRow(
+                        title: "Chuyển đổi dịch vụ",
+                        subtitle: "Chọn dịch vụ mới, lưu lịch sử dịch vụ cũ",
+                        icon: "arrow.triangle.2.circlepath.circle.fill",
+                        color: FBTheme.blue
+                    ) {
+                        openInstallEditor(item, mode: .switchService)
+                    }
+
+                    actionSheetRow(
+                        title: "Chỉnh sửa thông tin",
+                        subtitle: "Sửa địa chỉ, phòng, MAC, dịch vụ, email, ghi chú",
+                        icon: "pencil.circle.fill",
+                        color: FBTheme.green
+                    ) {
+                        openInstallEditor(item, mode: .editInfo)
+                    }
+
+                    actionSheetRow(
+                        title: "Thu hồi box",
+                        subtitle: "Chuyển trạng thái sang Thu hồi box",
+                        icon: "tray.and.arrow.up.fill",
+                        color: FBTheme.red
+                    ) {
+                        openInstallEditor(item, mode: .retrieve)
+                    }
+                }
+
+                Button {
+                    selectedInstallForAction = nil
+                } label: {
+                    Text("Hủy")
+                        .font(.system(size: 14.5, weight: .bold))
+                        .foregroundColor(FBTheme.textPrimary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                        .background(FBTheme.inputBg)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(FBTheme.border, lineWidth: 0.9)
+                        )
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 10)
+            .padding(.bottom, 28)
+            .background(.ultraThinMaterial)
+            .background(FBTheme.cardBg.opacity(0.65))
+            .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .stroke(FBTheme.border, lineWidth: 1)
+            )
+            .shadow(color: Color.black.opacity(isDarkMode ? 0.45 : 0.16), radius: 22, x: 0, y: -4)
+            .padding(.horizontal, 10)
+            .padding(.bottom, 6)
+        }
+    }
+
+    private func actionSheetRow(
+        title: String,
+        subtitle: String,
+        icon: String,
+        color: Color,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                Image(systemName: icon)
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundColor(color)
+                    .frame(width: 38, height: 38)
+                    .background(color.opacity(0.15))
+                    .clipShape(Circle())
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title)
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(color)
+                    Text(subtitle)
+                        .font(.system(size: 11))
+                        .foregroundColor(FBTheme.textSecondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundColor(FBTheme.textSecondary.opacity(0.7))
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(FBTheme.inputBg.opacity(0.65))
+            .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .stroke(color.opacity(0.22), lineWidth: 0.9)
+            )
+        }
+    }
+
+    private func showEditBanner(_ message: String, style: ToastStyle = .info) {
+        editBannerTask?.cancel()
+        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+            editBanner = ToastBanner(message: message, style: style)
+        }
+        editBannerTask = Task {
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            if !Task.isCancelled {
+                await MainActor.run {
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        editBanner = nil
+                    }
+                }
+            }
+        }
+    }
+
+    private func showEditAlertDialog(_ title: String, _ message: String) {
+        editAlertTitle = title
+        editAlertMessage = message
+        showEditAlert = true
+    }
+
+    private func handleEditPickedMACImage(_ image: UIImage) {
+        editIsScanningMAC = true
+        showEditBanner("Đang nhận diện mã MAC từ ảnh…", style: .info)
+        Task {
+            let detected = await MACScannerService.scanMAC(from: image)
+            editIsScanningMAC = false
+            if let detected {
+                editNewMAC = detected
+                showEditBanner("Đã quét thấy MAC: \(detected)", style: .success)
+            } else {
+                showEditBanner("Không nhận diện được MAC — hãy chụp rõ nhãn hơn hoặc nhập tay.", style: .error)
+                showEditAlertDialog("Không nhận diện được MAC", "Hãy chụp gần hơn, rõ nét phần nhãn chứa mã MAC hoặc nhập tay.")
+            }
+        }
+    }
+
+    private func fetchMACForEditFromADB() {
+        guard isConnected else {
+            showEditBanner("Chưa kết nối ADB với Android Box.", style: .warning)
+            return
+        }
+        editIsFetchingADB = true
+        Task {
+            let fetched = await adb.fetchMACAddress()
+            editIsFetchingADB = false
+            if let mac = fetched, !mac.isEmpty {
+                editNewMAC = mac.uppercased()
+                showEditBanner("Đã lấy MAC từ Box: \(mac.uppercased())", style: .success)
+            } else {
+                showEditBanner("Không đọc được MAC từ Box đang kết nối.", style: .error)
+            }
+        }
+    }
+
     private func openInstallEditor(_ item: BoxInstallation, mode: InstallEditMode) {
         selectedInstallForAction = nil
         editingInstallTarget = item
+        editBanner = nil
         editNewMAC = mode == .replaceFaulty ? "" : item.macAddress
         editService = item.service
         editAddress = item.address
@@ -3445,7 +3645,13 @@ struct ContentView: View {
         case .replaceFaulty:
             let newMAC = editNewMAC.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
             guard !newMAC.isEmpty else {
-                showToast("Vui lòng nhập địa chỉ MAC mới", style: .warning)
+                showEditBanner("Vui lòng nhập hoặc quét địa chỉ MAC mới.", style: .warning)
+                showEditAlertDialog("Thiếu địa chỉ MAC mới", "Hãy nhập tay, quét Camera OCR, chọn ảnh hoặc lấy từ ADB trước khi lưu.")
+                return
+            }
+            if newMAC == target.macAddress.uppercased() {
+                showEditBanner("MAC mới đang trùng với MAC cũ.", style: .warning)
+                showEditAlertDialog("MAC chưa thay đổi", "Vui lòng nhập địa chỉ MAC khác với MAC hiện tại (\(target.macAddress)).")
                 return
             }
             updated.actionType = .replaceFaulty
@@ -3456,7 +3662,8 @@ struct ContentView: View {
 
         case .switchService:
             guard editService != target.service else {
-                showToast("Vui lòng chọn dịch vụ mới khác dịch vụ hiện tại", style: .warning)
+                showEditBanner("Vui lòng chọn dịch vụ mới khác dịch vụ hiện tại.", style: .warning)
+                showEditAlertDialog("Chưa chọn dịch vụ mới", "Hãy chọn 1 dịch vụ khác \(target.service.rawValue) để chuyển đổi.")
                 return
             }
             updated.actionType = .switchService
@@ -3474,7 +3681,8 @@ struct ContentView: View {
             let cleanAddr = editAddress.trimmingCharacters(in: .whitespacesAndNewlines)
             let cleanMAC = editNewMAC.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
             guard !cleanAddr.isEmpty, !cleanMAC.isEmpty else {
-                showToast("Địa chỉ và MAC không được để trống", style: .warning)
+                showEditBanner("Địa chỉ lắp đặt và MAC không được để trống.", style: .warning)
+                showEditAlertDialog("Thiếu thông tin bắt buộc", "Vui lòng nhập đầy đủ Địa chỉ lắp đặt và Địa chỉ MAC.")
                 return
             }
             updated.address = cleanAddr
@@ -3490,97 +3698,382 @@ struct ContentView: View {
         store.updateInstallation(updated)
         editingInstallMode = nil
         editingInstallTarget = nil
-        showToast("Đã cập nhật: \(mode.shortTitle) (\(updated.macAddress))", style: .success)
+        showNotice(
+            "Đã cập nhật: \(mode.shortTitle)",
+            "Box \(updated.macAddress) • \(updated.service.rawValue) đã được lưu và làm mới trong danh sách.",
+            style: .success
+        )
     }
 
     @ViewBuilder
     private func installEditSheet(target: BoxInstallation, mode: InstallEditMode) -> some View {
-        NavigationStack {
-            Form {
-                Section("Box đang thao tác") {
-                    LabeledContent("MAC hiện tại") {
-                        Text(target.macAddress)
-                            .font(.system(size: 13, weight: .bold, design: .monospaced))
-                    }
-                    LabeledContent("Dịch vụ", value: target.service.rawValue)
-                    LabeledContent("Địa chỉ", value: target.address)
-                    if let room = target.room, !room.isEmpty {
-                        LabeledContent("Phòng", value: room)
-                    }
-                }
+        let trimmedMAC = editNewMAC.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let otherDuplicates = (!trimmedMAC.isEmpty && (mode == .replaceFaulty || mode == .editInfo))
+            ? store.findDuplicateInstallations(for: trimmedMAC).filter { $0.id != target.id }
+            : []
 
-                switch mode {
-                case .replaceFaulty:
-                    Section("Thay thế box lỗi (đổi MAC)") {
-                        Text("MAC cũ \(target.macAddress) sẽ được tự động lưu lại trong lịch sử bản ghi.")
-                            .font(.system(size: 12))
-                            .foregroundColor(.secondary)
-                        TextField("Nhập địa chỉ MAC mới (VD: AA:BB:CC:DD:EE:FF)", text: $editNewMAC)
-                            .font(.system(size: 13.5, design: .monospaced))
-                            .textInputAutocapitalization(.characters)
-                            .autocorrectionDisabled()
-                        TextField("Lý do thay thế / Ghi chú (tuỳ chọn)", text: $editNote)
-                    }
+        ZStack(alignment: .top) {
+            LinearGradient(
+                colors: [FBTheme.canvas, FBTheme.canvasAccent, FBTheme.canvas],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            .ignoresSafeArea()
 
-                case .switchService:
-                    Section("Chuyển đổi dịch vụ") {
-                        Text("Dịch vụ cũ (\(target.service.rawValue)) sẽ được tự động lưu lại.")
-                            .font(.system(size: 12))
-                            .foregroundColor(.secondary)
-                        Picker("Dịch vụ mới", selection: $editService) {
-                            ForEach(BoxServiceType.allCases) { svc in
-                                Text(svc.rawValue).tag(svc)
-                            }
-                        }
-                        TextField("Ghi chú chuyển đổi (tuỳ chọn)", text: $editNote)
-                    }
-
-                case .retrieve:
-                    Section("Thu hồi box") {
-                        Text("Trạng thái của box \(target.macAddress) sẽ được chuyển sang Thu hồi box trong danh sách và báo cáo.")
-                            .font(.system(size: 12))
-                            .foregroundColor(FBTheme.red)
-                        TextField("Lý do thu hồi / tình trạng box (tuỳ chọn)", text: $editNote)
-                    }
-
-                case .editInfo:
-                    Section("Chỉnh sửa thông tin bản ghi") {
-                        TextField("Địa chỉ lắp đặt", text: $editAddress)
-                        TextField("Phòng (tuỳ chọn)", text: $editRoom)
-                        TextField("Địa chỉ MAC", text: $editNewMAC)
-                            .font(.system(size: 13.5, design: .monospaced))
-                            .textInputAutocapitalization(.characters)
-                            .autocorrectionDisabled()
-                        Picker("Dịch vụ", selection: $editService) {
-                            ForEach(BoxServiceType.allCases) { svc in
-                                Text(svc.rawValue).tag(svc)
-                            }
-                        }
-                        TextField("Email (tuỳ chọn)", text: $editEmail)
-                            .keyboardType(.emailAddress)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                        TextField("Ghi chú (tuỳ chọn)", text: $editNote)
-                    }
-                }
-            }
-            .navigationTitle(mode.shortTitle)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Hủy") {
+            VStack(spacing: 0) {
+                // Header giống chuẩn Liquid Glass
+                HStack(spacing: 10) {
+                    Text(mode.shortTitle)
+                        .font(.system(size: 18, weight: .bold))
+                        .foregroundColor(FBTheme.textPrimary)
+                    Spacer()
+                    Button {
                         editingInstallMode = nil
                         editingInstallTarget = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundColor(FBTheme.textSecondary)
+                            .frame(width: 30, height: 30)
+                            .background(FBTheme.inputBg)
+                            .clipShape(Circle())
                     }
                 }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(mode == .retrieve ? "Xác nhận thu hồi" : "Lưu cập nhật") {
-                        commitInstallEdit(target: target, mode: mode)
+                .padding(.horizontal, 16)
+                .padding(.top, 18)
+                .padding(.bottom, 10)
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        // Thẻ tóm tắt box hiện tại (Mẫu 1)
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("Thông tin box hiện tại")
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundColor(FBTheme.textPrimary)
+                            Label {
+                                Text("MAC cũ: \(target.macAddress)")
+                                    .font(.system(size: 12.5, weight: .bold, design: .monospaced))
+                                    .foregroundColor(FBTheme.textPrimary)
+                            } icon: {
+                                Image(systemName: "cpu")
+                                    .font(.system(size: 12))
+                                    .foregroundColor(FBTheme.blue)
+                            }
+                            Label {
+                                Text("Dịch vụ: \(target.service.rawValue)")
+                                    .font(.system(size: 12))
+                                    .foregroundColor(FBTheme.textSecondary)
+                            } icon: {
+                                Image(systemName: "tv")
+                                    .font(.system(size: 12))
+                                    .foregroundColor(FBTheme.green)
+                            }
+                            Label {
+                                Text("Địa chỉ: \(target.address)\(target.room.map { " • Phòng \($0)" } ?? "")")
+                                    .font(.system(size: 12))
+                                    .foregroundColor(FBTheme.textSecondary)
+                            } icon: {
+                                Image(systemName: "mappin.and.ellipse")
+                                    .font(.system(size: 12))
+                                    .foregroundColor(FBTheme.amber)
+                            }
+                        }
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(FBTheme.cardBg)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(FBTheme.border, lineWidth: 1)
+                        )
+
+                        // Khu vực nhập liệu theo từng chức năng — font/spacing giống hệt Lắp đặt
+                        switch mode {
+                        case .replaceFaulty:
+                            editMACFieldBlock(label: "Địa chỉ MAC mới", duplicates: otherDuplicates)
+                            editNoteFieldBlock(label: "Lý do thay thế / Ghi chú", placeholder: "VD: Box hỏng nguồn, không lên hình…")
+
+                        case .switchService:
+                            editServiceGridBlock(label: "Chọn dịch vụ mới")
+                            editNoteFieldBlock(label: "Ghi chú chuyển đổi (tùy chọn)", placeholder: "Nhập ghi chú chuyển dịch vụ…")
+                            HStack(spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundColor(FBTheme.amber)
+                                Text("Dịch vụ cũ (\(target.service.rawValue)) sẽ được tự động lưu vào lịch sử bản ghi.")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundColor(FBTheme.amber)
+                            }
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(FBTheme.amber.opacity(0.14))
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+
+                        case .retrieve:
+                            HStack(spacing: 8) {
+                                Image(systemName: "exclamationmark.octagon.fill")
+                                    .foregroundColor(FBTheme.red)
+                                Text("Trạng thái của box \(target.macAddress) sẽ được cập nhật thành Thu hồi box trong danh sách và báo cáo.")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundColor(FBTheme.red)
+                            }
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(FBTheme.red.opacity(0.12))
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                            editNoteFieldBlock(label: "Lý do thu hồi / tình trạng box", placeholder: "VD: Khách trả dịch vụ, box còn nguyên…")
+
+                        case .editInfo:
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("Địa chỉ lắp đặt")
+                                    .font(.system(size: 12.5, weight: .bold))
+                                    .foregroundColor(FBTheme.textPrimary)
+                                TextField("Nhập địa chỉ lắp đặt", text: $editAddress)
+                                    .font(.system(size: 13))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 9)
+                                    .background(FBTheme.inputBg)
+                                    .clipShape(RoundedRectangle(cornerRadius: 9))
+                            }
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("Phòng (tùy chọn)")
+                                    .font(.system(size: 12.5, weight: .bold))
+                                    .foregroundColor(FBTheme.textPrimary)
+                                TextField("VD: P.201", text: $editRoom)
+                                    .font(.system(size: 13))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 9)
+                                    .background(FBTheme.inputBg)
+                                    .clipShape(RoundedRectangle(cornerRadius: 9))
+                            }
+                            editMACFieldBlock(label: "Địa chỉ MAC", duplicates: otherDuplicates)
+                            editServiceGridBlock(label: "Dịch vụ chạy")
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("Email (tùy chọn)")
+                                    .font(.system(size: 12.5, weight: .bold))
+                                    .foregroundColor(FBTheme.textPrimary)
+                                TextField("Email liên hệ", text: $editEmail)
+                                    .font(.system(size: 13))
+                                    .keyboardType(.emailAddress)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 9)
+                                    .background(FBTheme.inputBg)
+                                    .clipShape(RoundedRectangle(cornerRadius: 9))
+                            }
+                            editNoteFieldBlock(label: "Ghi chú thêm (tùy chọn)", placeholder: "Nhập ghi chú…")
+                        }
+
+                        // Nút Lưu / Hủy đồng bộ Liquid Glass
+                        VStack(spacing: 8) {
+                            Button {
+                                commitInstallEdit(target: target, mode: mode)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: mode == .retrieve ? "tray.and.arrow.up.fill" : "checkmark.circle.fill")
+                                    Text(mode == .retrieve ? "Xác nhận thu hồi box" : "Lưu thay đổi")
+                                }
+                                .font(.system(size: 14.5, weight: .bold))
+                                .foregroundColor(.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                                .background(
+                                    mode == .retrieve
+                                    ? AnyShapeStyle(FBTheme.red)
+                                    : AnyShapeStyle(LinearGradient(colors: [FBTheme.blue, Color(red: 0.051, green: 0.373, blue: 0.820)], startPoint: .leading, endPoint: .trailing))
+                                )
+                                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                            }
+
+                            Button {
+                                editingInstallMode = nil
+                                editingInstallTarget = nil
+                            } label: {
+                                Text("Hủy")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundColor(FBTheme.textSecondary)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 11)
+                                    .background(FBTheme.inputBg)
+                                    .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                            }
+                        }
+                        .padding(.top, 4)
                     }
-                    .fontWeight(.bold)
-                    .foregroundColor(mode == .retrieve ? FBTheme.red : FBTheme.blue)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 28)
+                }
+                .scrollDismissesKeyboard(.interactively)
+            }
+
+            // Toast thông báo nổi NGAY TRÊN ĐẦU SHEET (không bao giờ bị che!)
+            if let banner = editBanner {
+                toastBannerView(banner)
+                    .padding(.top, 10)
+                    .padding(.horizontal, 14)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .zIndex(99)
+            }
+        }
+        .preferredColorScheme(isDarkMode ? .dark : .light)
+        .sheet(isPresented: $showEditCameraPicker) {
+            ImagePickerSheet(sourceType: .camera) { image in
+                handleEditPickedMACImage(image)
+            }
+        }
+        .sheet(isPresented: $showEditPhotoPicker) {
+            ImagePickerSheet(sourceType: .photoLibrary) { image in
+                handleEditPickedMACImage(image)
+            }
+        }
+        .alert(editAlertTitle, isPresented: $showEditAlert) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(editAlertMessage)
+        }
+    }
+
+    @ViewBuilder
+    private func editMACFieldBlock(label: String, duplicates: [BoxInstallation]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(label)
+                .font(.system(size: 12.5, weight: .bold))
+                .foregroundColor(FBTheme.textPrimary)
+
+            HStack(spacing: 6) {
+                TextField("AA:BB:CC:DD:EE:FF", text: $editNewMAC)
+                    .font(.system(size: 14, weight: .semibold, design: .monospaced))
+                    .textInputAutocapitalization(.characters)
+                    .autocorrectionDisabled()
+                if !editNewMAC.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Image(systemName: duplicates.isEmpty ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                        .foregroundColor(duplicates.isEmpty ? FBTheme.green : FBTheme.amber)
                 }
             }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 10)
+            .background(FBTheme.inputBg)
+            .clipShape(RoundedRectangle(cornerRadius: 9))
+            .overlay(
+                RoundedRectangle(cornerRadius: 9)
+                    .stroke(duplicates.isEmpty ? FBTheme.border : FBTheme.amber, lineWidth: 1)
+            )
+
+            // 3 nút thao tác giống hệt lúc Lắp đặt
+            HStack(spacing: 6) {
+                Button { showEditCameraPicker = true } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "camera.fill")
+                        Text("Quét Camera")
+                    }
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundColor(FBTheme.blue)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .background(FBTheme.blueSoft)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+                .disabled(editIsScanningMAC)
+
+                Button { showEditPhotoPicker = true } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "photo.fill")
+                        Text("Chọn ảnh OCR")
+                    }
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundColor(FBTheme.blue)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .background(FBTheme.blueSoft)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+                .disabled(editIsScanningMAC)
+
+                Button { fetchMACForEditFromADB() } label: {
+                    HStack(spacing: 4) {
+                        if editIsFetchingADB {
+                            ProgressView().scaleEffect(0.7)
+                        } else {
+                            Image(systemName: "terminal.fill")
+                        }
+                        Text("Lấy từ ADB")
+                    }
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundColor(isConnected ? FBTheme.green : FBTheme.textSecondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .background(isConnected ? FBTheme.greenSoft : FBTheme.inputBg)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+                .disabled(editIsFetchingADB)
+            }
+
+            if !duplicates.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundColor(FBTheme.amber)
+                    Text("Cảnh báo: MAC này đang trùng với \(duplicates.count) bản ghi khác trong danh sách.")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(FBTheme.amber)
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(FBTheme.amber.opacity(0.14))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func editServiceGridBlock(label: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(label)
+                .font(.system(size: 12.5, weight: .bold))
+                .foregroundColor(FBTheme.textPrimary)
+            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                ForEach(BoxServiceType.allCases) { svc in
+                    let active = editService == svc
+                    Button { editService = svc } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: active ? "checkmark.circle.fill" : "tv")
+                                .font(.system(size: 12, weight: .bold))
+                            Text(svc.rawValue)
+                                .font(.system(size: 11.5, weight: .bold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                        }
+                        .foregroundColor(active ? .white : FBTheme.textPrimary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .padding(.horizontal, 6)
+                        .background(
+                            active
+                            ? AnyShapeStyle(LinearGradient(colors: [FBTheme.blue, Color(red: 0.051, green: 0.373, blue: 0.820)], startPoint: .leading, endPoint: .trailing))
+                            : AnyShapeStyle(FBTheme.inputBg)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10)
+                                .stroke(active ? Color.clear : FBTheme.border, lineWidth: 0.9)
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func editNoteFieldBlock(label: String, placeholder: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(label)
+                .font(.system(size: 12.5, weight: .bold))
+                .foregroundColor(FBTheme.textPrimary)
+            TextField(placeholder, text: $editNote)
+                .font(.system(size: 13))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 9)
+                .background(FBTheme.inputBg)
+                .clipShape(RoundedRectangle(cornerRadius: 9))
         }
     }
 
