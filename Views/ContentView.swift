@@ -94,6 +94,24 @@ private enum InstallSubTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+private enum InstallEditMode: String, Identifiable {
+    case replaceFaulty = "Thay thế box lỗi (đổi MAC)"
+    case switchService = "Chuyển đổi dịch vụ"
+    case retrieve = "Thu hồi box"
+    case editInfo = "Chỉnh sửa thông tin"
+
+    var id: String { rawValue }
+
+    var shortTitle: String {
+        switch self {
+        case .replaceFaulty: return "Thay thế box lỗi"
+        case .switchService: return "Chuyển đổi dịch vụ"
+        case .retrieve: return "Thu hồi box"
+        case .editInfo: return "Chỉnh sửa thông tin"
+        }
+    }
+}
+
 private enum LogFilter: String, CaseIterable, Identifiable {
     case all = "Tất cả"
     case commands = "Lệnh"
@@ -226,6 +244,15 @@ struct ContentView: View {
     @State private var installPreviousService: BoxServiceType = .international
     @State private var pendingPowerAction: PowerAction?
     @State private var pendingDuplicateInstall: BoxInstallation?
+    @State private var selectedInstallForAction: BoxInstallation?
+    @State private var editingInstallTarget: BoxInstallation?
+    @State private var editingInstallMode: InstallEditMode?
+    @State private var editNewMAC = ""
+    @State private var editService: BoxServiceType = .international
+    @State private var editAddress = ""
+    @State private var editRoom = ""
+    @State private var editEmail = ""
+    @State private var editNote = ""
     @State private var searchText = ""
 
     @State private var commandText = "getprop ro.product.model"
@@ -531,6 +558,41 @@ struct ContentView: View {
             }
         } message: {
             Text(pendingPowerAction?.detail ?? "")
+        }
+        .confirmationDialog(
+            selectedInstallForAction.map { "\($0.macAddress) • \($0.service.rawValue)" } ?? "Thao tác với Box",
+            isPresented: Binding(
+                get: { selectedInstallForAction != nil },
+                set: { if !$0 { selectedInstallForAction = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let item = selectedInstallForAction {
+                Button(InstallEditMode.replaceFaulty.rawValue) {
+                    openInstallEditor(item, mode: .replaceFaulty)
+                }
+                Button(InstallEditMode.switchService.rawValue) {
+                    openInstallEditor(item, mode: .switchService)
+                }
+                Button(InstallEditMode.editInfo.rawValue) {
+                    openInstallEditor(item, mode: .editInfo)
+                }
+                Button(InstallEditMode.retrieve.rawValue, role: .destructive) {
+                    openInstallEditor(item, mode: .retrieve)
+                }
+                Button("Hủy", role: .cancel) {
+                    selectedInstallForAction = nil
+                }
+            }
+        } message: {
+            if let item = selectedInstallForAction {
+                Text("\(item.address)\(item.room.map { " • Phòng \($0)" } ?? "")")
+            }
+        }
+        .sheet(item: $editingInstallMode, onDismiss: { editingInstallTarget = nil }) { mode in
+            if let target = editingInstallTarget {
+                installEditSheet(target: target, mode: mode)
+            }
         }
         .alert("Cảnh báo trùng địa chỉ MAC", isPresented: Binding(
             get: { pendingDuplicateInstall != nil },
@@ -3257,9 +3319,14 @@ struct ContentView: View {
             .fbCardStyle()
         } else {
             VStack(alignment: .leading, spacing: 10) {
-                Text("Danh sách đã lắp đặt (\(store.installations.count))")
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundColor(FBTheme.textPrimary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Danh sách đã lắp đặt (\(store.installations.count))")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(FBTheme.textPrimary)
+                    Text("Chạm vào 1 box để đổi mới, chuyển dịch vụ, thu hồi hoặc sửa thông tin.")
+                        .font(.system(size: 11))
+                        .foregroundColor(FBTheme.textSecondary)
+                }
 
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass")
@@ -3322,6 +3389,16 @@ struct ContentView: View {
                                     .lineLimit(1)
                             }
                             Spacer()
+                            HStack(spacing: 4) {
+                                Image(systemName: "slider.horizontal.3")
+                                Text("Sửa")
+                            }
+                            .font(.system(size: 10.5, weight: .bold))
+                            .foregroundColor(FBTheme.blue)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(FBTheme.blueSoft)
+                            .clipShape(Capsule())
                             Button { store.removeInstallation(item) } label: {
                                 Image(systemName: "trash")
                                     .font(.system(size: 12))
@@ -3335,11 +3412,175 @@ struct ContentView: View {
                         }
                     }
                     .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .background(FBTheme.inputBg.opacity(0.6))
                     .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        selectedInstallForAction = item
+                    }
                 }
             }
             .fbCardStyle()
+        }
+    }
+
+    private func openInstallEditor(_ item: BoxInstallation, mode: InstallEditMode) {
+        selectedInstallForAction = nil
+        editingInstallTarget = item
+        editNewMAC = mode == .replaceFaulty ? "" : item.macAddress
+        editService = item.service
+        editAddress = item.address
+        editRoom = item.room ?? ""
+        editEmail = item.email ?? ""
+        editNote = mode == .retrieve ? "" : (item.note ?? "")
+        editingInstallMode = mode
+    }
+
+    private func commitInstallEdit(target: BoxInstallation, mode: InstallEditMode) {
+        var updated = target
+        let trimmedNote = editNote.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        switch mode {
+        case .replaceFaulty:
+            let newMAC = editNewMAC.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            guard !newMAC.isEmpty else {
+                showToast("Vui lòng nhập địa chỉ MAC mới", style: .warning)
+                return
+            }
+            updated.actionType = .replaceFaulty
+            updated.oldMacAddress = target.macAddress
+            updated.macAddress = newMAC
+            updated.note = trimmedNote.isEmpty ? nil : trimmedNote
+            updated.installedAt = .now
+
+        case .switchService:
+            guard editService != target.service else {
+                showToast("Vui lòng chọn dịch vụ mới khác dịch vụ hiện tại", style: .warning)
+                return
+            }
+            updated.actionType = .switchService
+            updated.previousService = target.service
+            updated.service = editService
+            updated.note = trimmedNote.isEmpty ? nil : trimmedNote
+            updated.installedAt = .now
+
+        case .retrieve:
+            updated.actionType = .retrieve
+            updated.note = trimmedNote.isEmpty ? nil : trimmedNote
+            updated.installedAt = .now
+
+        case .editInfo:
+            let cleanAddr = editAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanMAC = editNewMAC.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            guard !cleanAddr.isEmpty, !cleanMAC.isEmpty else {
+                showToast("Địa chỉ và MAC không được để trống", style: .warning)
+                return
+            }
+            updated.address = cleanAddr
+            updated.macAddress = cleanMAC
+            updated.service = editService
+            let r = editRoom.trimmingCharacters(in: .whitespacesAndNewlines)
+            updated.room = r.isEmpty ? nil : r
+            let e = editEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+            updated.email = e.isEmpty ? nil : e
+            updated.note = trimmedNote.isEmpty ? nil : trimmedNote
+        }
+
+        store.updateInstallation(updated)
+        editingInstallMode = nil
+        editingInstallTarget = nil
+        showToast("Đã cập nhật: \(mode.shortTitle) (\(updated.macAddress))", style: .success)
+    }
+
+    @ViewBuilder
+    private func installEditSheet(target: BoxInstallation, mode: InstallEditMode) -> some View {
+        NavigationStack {
+            Form {
+                Section("Box đang thao tác") {
+                    LabeledContent("MAC hiện tại") {
+                        Text(target.macAddress)
+                            .font(.system(size: 13, weight: .bold, design: .monospaced))
+                    }
+                    LabeledContent("Dịch vụ", value: target.service.rawValue)
+                    LabeledContent("Địa chỉ", value: target.address)
+                    if let room = target.room, !room.isEmpty {
+                        LabeledContent("Phòng", value: room)
+                    }
+                }
+
+                switch mode {
+                case .replaceFaulty:
+                    Section("Thay thế box lỗi (đổi MAC)") {
+                        Text("MAC cũ \(target.macAddress) sẽ được tự động lưu lại trong lịch sử bản ghi.")
+                            .font(.system(size: 12))
+                            .foregroundColor(.secondary)
+                        TextField("Nhập địa chỉ MAC mới (VD: AA:BB:CC:DD:EE:FF)", text: $editNewMAC)
+                            .font(.system(size: 13.5, design: .monospaced))
+                            .textInputAutocapitalization(.characters)
+                            .autocorrectionDisabled()
+                        TextField("Lý do thay thế / Ghi chú (tuỳ chọn)", text: $editNote)
+                    }
+
+                case .switchService:
+                    Section("Chuyển đổi dịch vụ") {
+                        Text("Dịch vụ cũ (\(target.service.rawValue)) sẽ được tự động lưu lại.")
+                            .font(.system(size: 12))
+                            .foregroundColor(.secondary)
+                        Picker("Dịch vụ mới", selection: $editService) {
+                            ForEach(BoxServiceType.allCases) { svc in
+                                Text(svc.rawValue).tag(svc)
+                            }
+                        }
+                        TextField("Ghi chú chuyển đổi (tuỳ chọn)", text: $editNote)
+                    }
+
+                case .retrieve:
+                    Section("Thu hồi box") {
+                        Text("Trạng thái của box \(target.macAddress) sẽ được chuyển sang Thu hồi box trong danh sách và báo cáo.")
+                            .font(.system(size: 12))
+                            .foregroundColor(FBTheme.red)
+                        TextField("Lý do thu hồi / tình trạng box (tuỳ chọn)", text: $editNote)
+                    }
+
+                case .editInfo:
+                    Section("Chỉnh sửa thông tin bản ghi") {
+                        TextField("Địa chỉ lắp đặt", text: $editAddress)
+                        TextField("Phòng (tuỳ chọn)", text: $editRoom)
+                        TextField("Địa chỉ MAC", text: $editNewMAC)
+                            .font(.system(size: 13.5, design: .monospaced))
+                            .textInputAutocapitalization(.characters)
+                            .autocorrectionDisabled()
+                        Picker("Dịch vụ", selection: $editService) {
+                            ForEach(BoxServiceType.allCases) { svc in
+                                Text(svc.rawValue).tag(svc)
+                            }
+                        }
+                        TextField("Email (tuỳ chọn)", text: $editEmail)
+                            .keyboardType(.emailAddress)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        TextField("Ghi chú (tuỳ chọn)", text: $editNote)
+                    }
+                }
+            }
+            .navigationTitle(mode.shortTitle)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Hủy") {
+                        editingInstallMode = nil
+                        editingInstallTarget = nil
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(mode == .retrieve ? "Xác nhận thu hồi" : "Lưu cập nhật") {
+                        commitInstallEdit(target: target, mode: mode)
+                    }
+                    .fontWeight(.bold)
+                    .foregroundColor(mode == .retrieve ? FBTheme.red : FBTheme.blue)
+                }
+            }
         }
     }
 
