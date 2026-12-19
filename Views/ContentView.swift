@@ -1227,6 +1227,60 @@ struct ContentView: View {
                 }
             }
 
+            // Nhận diện tự động chế độ mạng: Phát Wi-Fi (Hotspot) / Bắt Wi-Fi / 4G-5G
+            HStack(spacing: 8) {
+                let modeColor: Color = scanner.connectionMode == .hotspot ? FBTheme.green : (scanner.connectionMode == .wifi ? FBTheme.blue : FBTheme.amber)
+                let modeIcon: String = scanner.connectionMode == .hotspot ? "personalhotspot" : (scanner.connectionMode == .wifi ? "wifi" : "antenna.radiowaves.left.and.right.slash")
+                HStack(spacing: 5) {
+                    Image(systemName: modeIcon)
+                        .font(.system(size: 11.5, weight: .bold))
+                    Text(scanner.connectionMode.rawValue)
+                        .font(.system(size: 11, weight: .bold))
+                        .lineLimit(1)
+                }
+                .foregroundColor(modeColor)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(modeColor.opacity(0.14))
+                .clipShape(Capsule())
+
+                if let ip = scanner.detectedLocalIP {
+                    Text(ip)
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundColor(FBTheme.textSecondary)
+                }
+                Spacer()
+            }
+
+            if scanner.hasBothHotspotAndWifi {
+                HStack(spacing: 6) {
+                    Button {
+                        scanner.switchScanTarget(toHotspot: true)
+                        manualHost = scanner.defaultManualIPPrefix
+                    } label: {
+                        Text("Quét Hotspot (172.20.10.x)")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(scanner.connectionMode == .hotspot ? .white : FBTheme.textPrimary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                            .background(scanner.connectionMode == .hotspot ? FBTheme.green : FBTheme.inputBg)
+                            .clipShape(RoundedRectangle(cornerRadius: 7))
+                    }
+                    Button {
+                        scanner.switchScanTarget(toHotspot: false)
+                        manualHost = scanner.defaultManualIPPrefix
+                    } label: {
+                        Text("Quét Wi-Fi (\(scanner.wifiInfo?.subnetPrefix ?? "en0").x)")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(scanner.connectionMode == .wifi ? .white : FBTheme.textPrimary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                            .background(scanner.connectionMode == .wifi ? FBTheme.blue : FBTheme.inputBg)
+                            .clipShape(RoundedRectangle(cornerRadius: 7))
+                    }
+                }
+            }
+
             HStack(spacing: 8) {
                 TextField("Dải mạng (vd: 192.168.0)", text: $scanner.subnetPrefix)
                     .font(.system(size: 14, design: .monospaced))
@@ -3149,6 +3203,60 @@ struct ContentView: View {
                     .background(FBTheme.amber.opacity(0.14))
                     .clipShape(RoundedRectangle(cornerRadius: 8))
                 }
+            }
+
+            // Dịch vụ chạy (4 dịch vụ)
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Dịch vụ chạy")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(FBTheme.textSecondary)
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                    ForEach(BoxServiceType.allCases) { svc in
+                        let active = installService == svc
+                        Button {
+                            installService = svc
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: active ? "checkmark.circle.fill" : "tv")
+                                    .font(.system(size: 12, weight: .bold))
+                                Text(svc.rawValue)
+                                    .font(.system(size: 11.5, weight: .bold))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                            }
+                            .foregroundColor(active ? .white : FBTheme.textPrimary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .padding(.horizontal, 6)
+                            .background(
+                                active
+                                ? AnyShapeStyle(LinearGradient(colors: [FBTheme.blue, Color(red: 0.051, green: 0.373, blue: 0.820)], startPoint: .leading, endPoint: .trailing))
+                                : AnyShapeStyle(FBTheme.inputBg)
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 9))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 9)
+                                    .stroke(active ? Color.clear : FBTheme.border, lineWidth: 0.9)
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Email (tùy chọn)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Email liên hệ (tùy chọn)")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(FBTheme.textSecondary)
+                TextField("VD: khachhang@gmail.com", text: $installEmail)
+                    .font(.system(size: 13))
+                    .keyboardType(.emailAddress)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 9)
+                    .background(FBTheme.inputBg)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
             }
 
             // Ghi chú thêm
