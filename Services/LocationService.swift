@@ -128,6 +128,24 @@ final class LocationService: NSObject, ObservableObject, CLLocationManagerDelega
     }
 
     private func reverseGeocode(location: CLLocation) async -> String? {
+        // Tầng 1: Apple CLGeocoder (vi_VN)
+        let appleAddr = await reverseGeocodeApple(location: location)
+        if let appleAddr, appleAddr.contains(",") && !Self.looksLikeCoordinates(appleAddr) {
+            // Nếu Apple đã trả số nhà hoặc tên đường đầy đủ thì dùng luôn
+            let first = appleAddr.split(separator: ",").first.map(String.init) ?? ""
+            if first.rangeOfCharacter(from: .decimalDigits) != nil || first.localizedCaseInsensitiveContains("đường") || first.localizedCaseInsensitiveContains("ngõ") || first.localizedCaseInsensitiveContains("phố") {
+                return appleAddr
+            }
+        }
+
+        // Tầng 2: OpenStreetMap Nominatim (rất chi tiết số nhà, ngõ, ngách tại Việt Nam)
+        if let osmAddr = await reverseGeocodeNominatim(location: location), !osmAddr.isEmpty {
+            return osmAddr
+        }
+        return appleAddr
+    }
+
+    private func reverseGeocodeApple(location: CLLocation) async -> String? {
         await withCheckedContinuation { continuation in
             geocoder.cancelGeocode()
             geocoder.reverseGeocodeLocation(location, preferredLocale: Locale(identifier: "vi_VN")) { placemarks, _ in
@@ -136,7 +154,6 @@ final class LocationService: NSObject, ObservableObject, CLLocationManagerDelega
                     return
                 }
 
-                // Ghép số nhà + tên đường/ngõ/phố đầy đủ theo địa chỉ Việt Nam
                 let sub = p.subThoroughfare?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 let road = p.thoroughfare?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 let streetLine: String
@@ -155,9 +172,7 @@ final class LocationService: NSObject, ObservableObject, CLLocationManagerDelega
                    !name.localizedCaseInsensitiveContains(streetLine) {
                     rawParts.append(name)
                 }
-                if !streetLine.isEmpty {
-                    rawParts.append(streetLine)
-                }
+                if !streetLine.isEmpty { rawParts.append(streetLine) }
                 for field in [p.subLocality, p.subAdministrativeArea, p.locality, p.administrativeArea] {
                     if let v = field?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty {
                         rawParts.append(v)
@@ -173,5 +188,59 @@ final class LocationService: NSObject, ObservableObject, CLLocationManagerDelega
                 continuation.resume(returning: unique.isEmpty ? nil : unique.joined(separator: ", "))
             }
         }
+    }
+
+    private func reverseGeocodeNominatim(location: CLLocation) async -> String? {
+        let lat = location.coordinate.latitude
+        let lon = location.coordinate.longitude
+        guard let url = URL(string: "https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=\(lat)&lon=\(lon)&accept-language=vi&addressdetails=1") else {
+            return nil
+        }
+        var req = URLRequest(url: url, timeoutInterval: 8)
+        req.setValue("DTS-iOS/6.9", forHTTPHeaderField: "User-Agent")
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+
+        if let addr = json["address"] as? [String: Any] {
+            let house = (addr["house_number"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let road = (addr["road"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let street: String
+            if !house.isEmpty && !road.isEmpty {
+                street = "\(house) \(road)"
+            } else {
+                street = !road.isEmpty ? road : house
+            }
+
+            let raw: [String] = [
+                street,
+                (addr["neighbourhood"] as? String) ?? (addr["quarter"] as? String) ?? (addr["hamlet"] as? String) ?? "",
+                (addr["suburb"] as? String) ?? (addr["village"] as? String) ?? (addr["town"] as? String) ?? "",
+                (addr["city_district"] as? String) ?? (addr["county"] as? String) ?? "",
+                (addr["city"] as? String) ?? (addr["state"] as? String) ?? ""
+            ].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+
+            var unique: [String] = []
+            for part in raw {
+                if !unique.contains(where: { $0.caseInsensitiveCompare(part) == .orderedSame }) {
+                    unique.append(part)
+                }
+            }
+            if !unique.isEmpty {
+                return unique.joined(separator: ", ")
+            }
+        }
+        if let display = (json["display_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !display.isEmpty {
+            let parts = display.split(separator: ",").prefix(5).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            return parts.joined(separator: ", ")
+        }
+        return nil
+    }
+
+    private static func looksLikeCoordinates(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.range(of: #"^-?\d+(\.\d+)?\s*,\s*-?\d+(\.\d+)?$"#, options: .regularExpression) != nil
     }
 }

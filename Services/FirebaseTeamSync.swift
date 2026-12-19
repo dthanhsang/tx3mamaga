@@ -44,6 +44,7 @@ final class FirebaseTeamSync: ObservableObject {
     private let monitorQueue = DispatchQueue(label: "dts.adb.firebase.netmon")
     private var autoFlushHandler: (() async -> Void)?
     private var pollTask: Task<Void, Never>?
+    private var lastRemoteUpdatedAt = ""
 
     private static let projectIdKey = "dts.fb.projectId.v1"
     private static let apiKeyKey = "dts.fb.apiKey.v1"
@@ -104,7 +105,7 @@ final class FirebaseTeamSync: ObservableObject {
         pollTask?.cancel()
         pollTask = Task { [weak self, weak store] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 12_000_000_000)
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
                 guard !Task.isCancelled, let self, let store else { break }
                 if self.isConfigured && self.isInTeam && self.isOnline && !self.isSyncing {
                     await self.pullAndMergeSilent(store: store)
@@ -349,9 +350,13 @@ final class FirebaseTeamSync: ObservableObject {
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
               let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
               let parsed = try? Self.parseTeamDocument(data) else { return }
+        let remoteMarker = "\(parsed.updatedAt)|\(parsed.installations.count)|\(parsed.history.count)"
+        guard remoteMarker != lastRemoteUpdatedAt else { return }
+        lastRemoteUpdatedAt = remoteMarker
         if !parsed.teamName.isEmpty { teamName = parsed.teamName }
         isOwner = (parsed.ownerUid == uid) || isOwner
         store.mergeFromCloud(installations: parsed.installations, history: parsed.history)
+        updateTimestampText("Tự cập nhật lúc")
         saveTeamMeta()
     }
 
@@ -508,6 +513,7 @@ final class FirebaseTeamSync: ObservableObject {
     private struct ParsedTeam {
         let teamName: String
         let ownerUid: String
+        let updatedAt: String
         let installations: [BoxInstallation]
         let history: [InstallationHistoryEntry]
     }
@@ -529,6 +535,7 @@ final class FirebaseTeamSync: ObservableObject {
         return ParsedTeam(
             teamName: str("teamName"),
             ownerUid: str("ownerUid"),
+            updatedAt: str("capNhatLuc"),
             installations: inst,
             history: hist
         )

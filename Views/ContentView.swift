@@ -3023,8 +3023,8 @@ struct ContentView: View {
                 installLon = loc.longitude
                 if let addr = loc.address, !addr.isEmpty {
                     installAddress = addr
-                } else {
-                    installAddress = String(format: "%.5f, %.5f", loc.latitude, loc.longitude)
+                } else if !silent {
+                    showToast("Chưa lấy được tên đường/ngõ (kiểm tra mạng) — toạ độ vẫn đã lưu ngầm.", style: .warning)
                 }
                 if !silent {
                     didManuallyEditInstallAddress = false
