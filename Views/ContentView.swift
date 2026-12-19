@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 private enum DockTab: String, CaseIterable, Identifiable {
     case connect = "Kết nối"
     case command = "Lệnh"
+    case utilities = "Tiện ích"
     case install = "Lắp đặt"
     case backup = "Sao lưu"
     case about = "Giới thiệu"
@@ -16,6 +17,7 @@ private enum DockTab: String, CaseIterable, Identifiable {
         switch self {
         case .connect: return "wifi"
         case .command: return "terminal.fill"
+        case .utilities: return "square.grid.2x2.fill"
         case .install: return "wrench.and.screwdriver.fill"
         case .backup: return "externaldrive.fill"
         case .about: return "info.circle.fill"
@@ -234,6 +236,10 @@ struct ContentView: View {
     @State private var pendingUninstallPkg: String?
     @State private var pendingLauncher: LauncherOption?
     @State private var disableDefaultLaunchersOnSwitch = true
+    @State private var grantTVOSOptionalPermissions = true
+    @State private var showTVOSLocalAPKImporter = false
+    @State private var showConfirmInstallTVOS = false
+    @State private var showConfirmRestoreTVOS = false
 
     // State cho mục Lắp đặt Box
     @State private var installAddress = ""
@@ -378,6 +384,8 @@ struct ContentView: View {
                             connectTabContent
                         case .command:
                             commandTabContent
+                        case .utilities:
+                            utilitiesTabContent
                         case .install:
                             installTabContent
                         case .backup:
@@ -556,6 +564,76 @@ struct ContentView: View {
             }
         } message: {
             Text("Bạn có chắc muốn gỡ cài đặt \(pendingUninstallPkg ?? "") khỏi Android Box?")
+        }
+        .alert("Cài đặt tvOS / tvMacOS Launcher", isPresented: $showConfirmInstallTVOS) {
+            Button("Hủy", role: .cancel) {}
+            Button("Tải & Cài ngay") {
+                Task {
+                    let (ok, msg) = await adb.installTVOSLauncher(
+                        disableCurrentHome: disableDefaultLaunchersOnSwitch,
+                        grantOptionalPermissions: grantTVOSOptionalPermissions
+                    )
+                    showNotice(
+                        ok ? "Cài tvOS / tvMacOS thành công" : "Cài tvOS / tvMacOS thất bại",
+                        msg,
+                        style: ok ? .success : .error
+                    )
+                }
+            }
+        } message: {
+            let current = adb.currentLauncher.isEmpty ? "sẽ tự động quét trước khi tắt" : adb.currentLauncher
+            Text("App sẽ tải bản mới nhất từ GitHub (techgenius1/tvOS-Launcher), cài đặt lên Box, xác định Launcher gốc (\(current)) rồi đặt tvOS / tvMacOS làm Home mặc định.")
+        }
+        .alert("Gỡ tvOS-Launcher & khôi phục gốc?", isPresented: $showConfirmRestoreTVOS) {
+            Button("Hủy", role: .cancel) {}
+            Button("Khôi phục & Gỡ", role: .destructive) {
+                Task {
+                    let (ok, msg) = await adb.uninstallTVOSLauncherAndRestore()
+                    showNotice(
+                        ok ? "Đã khôi phục Launcher gốc" : "Khôi phục thất bại",
+                        msg,
+                        style: ok ? .success : .error
+                    )
+                }
+            }
+        } message: {
+            Text("Sẽ bật lại các Launcher gốc (com.android.launcher, com.oranth.*) và gỡ com.techgenius.tvoslauncher khỏi Box.")
+        }
+        .fileImporter(
+            isPresented: $showTVOSLocalAPKImporter,
+            allowedContentTypes: [.data, .item],
+            allowsMultipleSelection: false
+        ) { result in
+            switch result {
+            case .success(let urls):
+                guard let url = urls.first else { return }
+                let fileName = url.lastPathComponent
+                Task {
+                    let loadResult: Result<Data, Error> = await Task.detached(priority: .userInitiated) {
+                        let scoped = url.startAccessingSecurityScopedResource()
+                        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                        return Result { try Data(contentsOf: url) }
+                    }.value
+                    switch loadResult {
+                    case .success(let data):
+                        let (ok, msg) = await adb.installTVOSLauncherFromLocalAPK(
+                            data: data,
+                            fileName: fileName,
+                            disableCurrentHome: disableDefaultLaunchersOnSwitch,
+                            grantOptionalPermissions: grantTVOSOptionalPermissions
+                        )
+                        showNotice(
+                            ok ? "Cài tvOS / tvMacOS thành công" : "Cài tvOS / tvMacOS thất bại",
+                            msg,
+                            style: ok ? .success : .error
+                        )
+                    case .failure(let err):
+                        showNotice("Không đọc được tệp APK", err.localizedDescription, style: .error)
+                    }
+                }
+            case .failure(let error):
+                showToast("Không mở được bộ chọn tệp: \(error.localizedDescription)", style: .error)
+            }
         }
         .alert("Xác nhận đổi Launcher mặc định", isPresented: Binding(
             get: { pendingLauncher != nil },
@@ -913,7 +991,7 @@ struct ContentView: View {
     // MARK: - Bottom Dock
 
     private var bottomDock: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 2) {
             ForEach(DockTab.allCases) { tab in
                 let active = selectedTab == tab
                 Button {
@@ -928,8 +1006,9 @@ struct ContentView: View {
                         Image(systemName: tab.icon)
                             .font(.system(size: 15, weight: active ? .bold : .medium))
                         Text(tab.rawValue)
-                            .font(.system(size: 9, weight: active ? .bold : .semibold))
+                            .font(.system(size: 8.5, weight: active ? .bold : .semibold))
                             .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                     }
                     .foregroundColor(active ? .white : FBTheme.textSecondary)
                     .frame(maxWidth: .infinity)
@@ -944,7 +1023,7 @@ struct ContentView: View {
                 }
             }
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, 6)
         .padding(.top, 6)
         .padding(.bottom, 14)
         .background(.ultraThinMaterial)
@@ -1710,6 +1789,173 @@ struct ContentView: View {
         }
         .fbCardStyle()
 
+        // Lối tắt sang tab Tiện ích
+        Button {
+            withAnimation(.easeOut(duration: 0.16)) { selectedTab = .utilities }
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "square.grid.2x2.fill")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundColor(FBTheme.blue)
+                    .frame(width: 34, height: 34)
+                    .background(FBTheme.blueSoft)
+                    .clipShape(RoundedRectangle(cornerRadius: 9))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("tvOS / tvMacOS, Đổi Launcher & CleanYourTV")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundColor(FBTheme.textPrimary)
+                    Text("Đã tách sang tab Tiện ích riêng để dễ thao tác")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(FBTheme.textSecondary)
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundColor(FBTheme.textSecondary)
+            }
+            .padding(12)
+            .fbCardStyle()
+        }
+    }
+
+    // MARK: - Tab 3: Tiện ích (tvOS / tvMacOS Launcher, Đổi Launcher, CleanYourTV)
+
+    @ViewBuilder
+    private var utilitiesTabContent: some View {
+        // tvOS / tvMacOS Launcher (techgenius1/tvOS-Launcher)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "appletv.fill")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundColor(.white)
+                    .frame(width: 32, height: 32)
+                    .background(
+                        LinearGradient(
+                            colors: [FBTheme.blue, Color(red: 0.051, green: 0.373, blue: 0.820)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 9))
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("tvOS / tvMacOS Launcher")
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundColor(FBTheme.textPrimary)
+                    Text("techgenius1/tvOS-Launcher • Android 7.0+")
+                        .font(.system(size: 11))
+                        .foregroundColor(FBTheme.textSecondary)
+                }
+                Spacer()
+                if !adb.tvOSLauncherLatestVersion.isEmpty {
+                    Text(adb.tvOSLauncherLatestVersion)
+                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                        .foregroundColor(FBTheme.blue)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(FBTheme.blueSoft)
+                        .clipShape(Capsule())
+                }
+            }
+
+            Text("Giao diện tvOS 26 / macOS Liquid Glass nhẹ mượt cho Android TV Box (chạy tốt trên TX3mini Android 7.1), có Control Center, widget tiếng Việt và CleanYourTV tích hợp. Tự tải bản mới nhất từ GitHub, cài đặt, xác định chuẩn Launcher gốc rồi mới chuyển Home mặc định.")
+                .font(.system(size: 11.5))
+                .foregroundColor(FBTheme.textSecondary)
+
+            if !adb.currentLauncher.isEmpty {
+                Text("Home hiện tại: \(adb.currentLauncher)")
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundColor(FBTheme.green)
+                    .padding(7)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(FBTheme.greenSoft)
+                    .clipShape(RoundedRectangle(cornerRadius: 7))
+            }
+
+            VStack(spacing: 6) {
+                Toggle(isOn: $disableDefaultLaunchersOnSwitch) {
+                    Text("Tắt launcher gốc (xác định chuẩn trước khi tắt)")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(FBTheme.textPrimary)
+                }
+                .tint(FBTheme.blue)
+
+                Toggle(isOn: $grantTVOSOptionalPermissions) {
+                    Text("Tự cấp quyền thông báo, Wi-Fi & nút nguồn")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(FBTheme.textPrimary)
+                }
+                .tint(FBTheme.blue)
+            }
+
+            if adb.isInstallingTVOSLauncher {
+                HStack(spacing: 8) {
+                    ProgressView().scaleEffect(0.85)
+                    Text(adb.tvOSLauncherProgressText)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(FBTheme.blue)
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(FBTheme.blueSoft)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+
+            Button {
+                showConfirmInstallTVOS = true
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.down.circle.fill")
+                    Text(adb.isInstallingTVOSLauncher ? "Đang cài đặt…" : "Tải & Cài tvOS / tvMacOS Launcher")
+                }
+                .font(.system(size: 13.5, weight: .bold))
+                .foregroundColor(.white)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 11)
+                .background(
+                    isConnected && !adb.isInstallingTVOSLauncher
+                    ? AnyShapeStyle(LinearGradient(colors: [FBTheme.blue, Color(red: 0.051, green: 0.373, blue: 0.820)], startPoint: .leading, endPoint: .trailing))
+                    : AnyShapeStyle(FBTheme.textSecondary.opacity(0.4))
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 9))
+            }
+            .disabled(!isConnected || adb.isInstallingTVOSLauncher)
+
+            HStack(spacing: 8) {
+                Button {
+                    showTVOSLocalAPKImporter = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "folder.fill")
+                        Text("Chọn file .apk sẵn")
+                    }
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(FBTheme.blue)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .background(FBTheme.blueSoft)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+                .disabled(!isConnected || adb.isInstallingTVOSLauncher)
+
+                Button {
+                    showConfirmRestoreTVOS = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.uturn.backward")
+                        Text("Gỡ & Khôi phục gốc")
+                    }
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(FBTheme.red)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .background(FBTheme.red.opacity(0.12))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+                .disabled(!isConnected || adb.isInstallingTVOSLauncher)
+            }
+        }
+        .fbCardStyle()
+
         // Đổi Launcher mặc định
         VStack(alignment: .leading, spacing: 10) {
             HStack {
@@ -1917,6 +2163,7 @@ struct ContentView: View {
             }
         }
         .fbCardStyle()
+
     }
 
     private func healthTile(title: String, value: String, icon: String, color: Color) -> some View {

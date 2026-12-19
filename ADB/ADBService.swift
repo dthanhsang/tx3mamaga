@@ -177,6 +177,9 @@ final class ADBService: ObservableObject {
     @Published private(set) var isScanningCleanTV = false
     @Published private(set) var isRunningCleanTV = false
     @Published private(set) var lastDisabledCleanTVPackages: [String] = UserDefaults.standard.stringArray(forKey: "adbbox.cleantv.disabled.v1") ?? []
+    @Published private(set) var isInstallingTVOSLauncher = false
+    @Published private(set) var tvOSLauncherProgressText = ""
+    @Published private(set) var tvOSLauncherLatestVersion = ""
 
     static let defaultLauncherPackages = [
         "com.android.launcher",
@@ -765,6 +768,292 @@ final class ADBService: ObservableObject {
             return (true, lines.joined(separator: "\n"))
         } catch {
             return (false, error.localizedDescription)
+        }
+    }
+
+    // MARK: - tvOS / tvMacOS Launcher (techgenius1/tvOS-Launcher)
+
+    static let tvOSLauncherPackage = "com.techgenius.tvoslauncher"
+    static let tvOSLauncherMainComponent = "com.techgenius.tvoslauncher/.MainActivity"
+    private static let tvOSLauncherReleasesAPI = "https://api.github.com/repos/techgenius1/tvOS-Launcher/releases/latest"
+    private static let tvOSLauncherFallbackURL = "https://github.com/techgenius1/tvOS-Launcher/releases/download/v2.5.0/tvOS-Launcher-v2.5.0.apk"
+    private static let tvOSLauncherCacheFile = "tvOS-Launcher-latest.apk"
+
+    private static var tvOSLauncherCacheURL: URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return docs.appendingPathComponent(tvOSLauncherCacheFile)
+    }
+
+    private func fetchLatestTVOSLauncherAPK() async -> (data: Data, label: String, fromCache: Bool)? {
+        var downloadURL = URL(string: Self.tvOSLauncherFallbackURL)
+        var versionLabel = "v2.5.0"
+
+        // Bước 1: Thử lấy bản mới nhất từ GitHub Releases API
+        if let apiURL = URL(string: Self.tvOSLauncherReleasesAPI) {
+            var req = URLRequest(url: apiURL, timeoutInterval: 15)
+            req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+            req.setValue("DTS-ADB-iOS/1.0", forHTTPHeaderField: "User-Agent")
+            if let (metaData, resp) = try? await URLSession.shared.data(for: req),
+               let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+               let json = try? JSONSerialization.jsonObject(with: metaData) as? [String: Any] {
+                if let tag = json["tag_name"] as? String, !tag.isEmpty {
+                    versionLabel = tag
+                }
+                if let assets = json["assets"] as? [[String: Any]],
+                   let apkAsset = assets.first(where: { (($0["name"] as? String) ?? "").lowercased().hasSuffix(".apk") }),
+                   let urlString = apkAsset["browser_download_url"] as? String,
+                   let parsed = URL(string: urlString) {
+                    downloadURL = parsed
+                }
+            }
+        }
+
+        // Bước 2: Tải file APK trực tiếp từ GitHub
+        if let url = downloadURL {
+            tvOSLauncherProgressText = "Đang tải tvOS-Launcher \(versionLabel)…"
+            var dlReq = URLRequest(url: url, timeoutInterval: 90)
+            dlReq.setValue("DTS-ADB-iOS/1.0", forHTTPHeaderField: "User-Agent")
+            if let (apkData, resp) = try? await URLSession.shared.data(for: dlReq),
+               let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+               apkData.count > 100_000,
+               apkData.prefix(2) == Data([0x50, 0x4B]) {
+                try? apkData.write(to: Self.tvOSLauncherCacheURL, options: .atomic)
+                tvOSLauncherLatestVersion = versionLabel
+                return (apkData, versionLabel, false)
+            }
+        }
+
+        // Bước 3: Fallback sang bản cache đã tải trước đó trên iPhone nếu offline
+        if let cached = try? Data(contentsOf: Self.tvOSLauncherCacheURL),
+           cached.count > 100_000,
+           cached.prefix(2) == Data([0x50, 0x4B]) {
+            let label = tvOSLauncherLatestVersion.isEmpty ? "bản lưu trên máy" : "\(tvOSLauncherLatestVersion) (cache)"
+            return (cached, label, true)
+        }
+        return nil
+    }
+
+    func installTVOSLauncher(disableCurrentHome: Bool, grantOptionalPermissions: Bool = true) async -> (Bool, String) {
+        guard connectedBox != nil else {
+            return (false, "Hãy kết nối ADB trước khi cài tvOS / tvMacOS Launcher.")
+        }
+        isInstallingTVOSLauncher = true
+        tvOSLauncherProgressText = "Đang kiểm tra bản phát hành mới nhất…"
+        defer {
+            isInstallingTVOSLauncher = false
+            tvOSLauncherProgressText = ""
+        }
+
+        guard let fetched = await fetchLatestTVOSLauncherAPK() else {
+            let msg = "Không tải được APK tvOS-Launcher từ GitHub và chưa có bản lưu trên iPhone. Hãy kiểm tra mạng hoặc dùng nút Chọn file .apk sẵn."
+            log(.error, msg)
+            return (false, msg)
+        }
+
+        let sourceNote = fetched.fromCache
+            ? "Dùng bản cache đã lưu (\(fetched.label))"
+            : "Đã tải từ GitHub (\(fetched.label))"
+        return await finalizeTVOSLauncherInstall(
+            data: fetched.data,
+            fileName: "tvos-launcher.apk",
+            sourceNote: sourceNote,
+            disableCurrentHome: disableCurrentHome,
+            grantOptionalPermissions: grantOptionalPermissions
+        )
+    }
+
+    func installTVOSLauncherFromLocalAPK(
+        data: Data,
+        fileName: String,
+        disableCurrentHome: Bool,
+        grantOptionalPermissions: Bool = true
+    ) async -> (Bool, String) {
+        guard connectedBox != nil else {
+            return (false, "Hãy kết nối ADB trước khi cài tvOS / tvMacOS Launcher.")
+        }
+        isInstallingTVOSLauncher = true
+        tvOSLauncherProgressText = "Đang chuẩn bị \(fileName)…"
+        defer {
+            isInstallingTVOSLauncher = false
+            tvOSLauncherProgressText = ""
+        }
+        return await finalizeTVOSLauncherInstall(
+            data: data,
+            fileName: fileName,
+            sourceNote: "Tệp local: \(fileName)",
+            disableCurrentHome: disableCurrentHome,
+            grantOptionalPermissions: grantOptionalPermissions
+        )
+    }
+
+    private func finalizeTVOSLauncherInstall(
+        data: Data,
+        fileName: String,
+        sourceNote: String,
+        disableCurrentHome: Bool,
+        grantOptionalPermissions: Bool
+    ) async -> (Bool, String) {
+        guard let box = connectedBox else {
+            return (false, "Mất kết nối ADB.")
+        }
+        let remotePath = "/data/local/tmp/tvos-launcher.apk"
+        var lines: [String] = [sourceNote]
+
+        do {
+            let activeClient: DirectADBClient
+            if let existing = client, existing.isConnected {
+                activeClient = existing
+            } else {
+                let fresh = try await makeClient(host: box.host, port: box.port, timeout: 15)
+                client = fresh
+                activeClient = fresh
+            }
+
+            // 1. Xác định Launcher gốc đang chạy TRƯỚC khi cài/tắt
+            tvOSLauncherProgressText = "Đang xác định Launcher gốc trên Box…"
+            let detectedBefore = await detectActiveHomeComponent(using: activeClient)
+            let detectedPkg = String(detectedBefore.split(separator: "/").first ?? "")
+            if !detectedBefore.isEmpty {
+                currentLauncher = detectedBefore
+                lines.append("Launcher gốc phát hiện: \(detectedBefore)")
+            }
+
+            // 2. Đẩy file APK lên Box qua sync:
+            tvOSLauncherProgressText = "Đang gửi APK lên Box (\(max(1, data.count / 1024)) KB)…"
+            try await activeClient.pushFile(data: data, remotePath: remotePath)
+
+            // 3. Cài đặt APK
+            tvOSLauncherProgressText = "Đang cài đặt tvOS / tvMacOS Launcher…"
+            let installCmd = "pm install -r -d \(remotePath)"
+            log(.command, "adb shell \(installCmd)", command: installCmd)
+            let installOut = try await activeClient.executeShell(installCmd, timeout: 120)
+            _ = try? await activeClient.executeShell("rm -f \(remotePath)", timeout: 8)
+            let installTrimmed = installOut.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            guard installTrimmed.localizedCaseInsensitiveContains("Success") else {
+                log(.error, "Cài tvOS-Launcher thất bại: \(installTrimmed)")
+                return (false, "Cài đặt thất bại: \(installTrimmed.isEmpty ? "Không có phản hồi" : installTrimmed)")
+            }
+            lines.append("✓ Cài đặt APK thành công")
+
+            // 4. Cấp các quyền khuyến nghị cho tvOS-Launcher (không làm fail nếu Android 7.1 không hỗ trợ)
+            if grantOptionalPermissions {
+                tvOSLauncherProgressText = "Đang cấp quyền hiển thị & thông báo…"
+                let permCmds = [
+                    "pm grant \(Self.tvOSLauncherPackage) android.permission.ACCESS_FINE_LOCATION",
+                    "cmd notification allow_listener \(Self.tvOSLauncherPackage)/\(Self.tvOSLauncherPackage).MediaWatchService",
+                    "dpm set-active-admin \(Self.tvOSLauncherPackage)/.SleepReceiver\\$Admin"
+                ]
+                var granted = 0
+                for cmd in permCmds {
+                    let out = (try? await activeClient.executeShell(cmd, timeout: 8)) ?? ""
+                    let low = out.lowercased()
+                    if !low.contains("error") && !low.contains("exception") && !low.contains("unknown") {
+                        granted += 1
+                    }
+                }
+                lines.append("• Đã gửi lệnh cấp quyền tuỳ chọn (\(granted)/\(permCmds.count) OK)")
+            }
+
+            // 5. Xác định component HOME của tvOS-Launcher
+            var targetComponent = Self.tvOSLauncherMainComponent
+            let resolveOut = (try? await activeClient.executeShell(
+                "cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME \(Self.tvOSLauncherPackage) 2>/dev/null | tail -n 1",
+                timeout: 8
+            )) ?? ""
+            let resolved = resolveOut.trimmingCharacters(in: .whitespacesAndNewlines)
+            if resolved.contains("/") && resolved.hasPrefix(Self.tvOSLauncherPackage) && !resolved.contains(" ") {
+                targetComponent = resolved
+            }
+
+            // 6. Tắt launcher gốc ĐÃ XÁC ĐỊNH (nếu bật tuỳ chọn)
+            if disableCurrentHome {
+                tvOSLauncherProgressText = "Đang tắt Launcher gốc đã xác định…"
+                var toDisable: [String] = []
+                if !detectedPkg.isEmpty && detectedPkg != Self.tvOSLauncherPackage && detectedPkg != "android" && detectedPkg != "com.android.settings" {
+                    toDisable.append(detectedPkg)
+                }
+                for pkg in Self.defaultLauncherPackages where pkg != Self.tvOSLauncherPackage && !toDisable.contains(pkg) {
+                    toDisable.append(pkg)
+                }
+                for pkg in toDisable {
+                    let cmd = "pm disable-user --user 0 \(pkg)"
+                    log(.command, "adb shell \(cmd)", command: cmd)
+                    _ = try? await activeClient.executeShell(cmd, timeout: 8)
+                }
+                lines.append("• Đã tắt Launcher gốc (\(toDisable.count) gói)")
+            }
+
+            // 7. Đặt làm Home mặc định & xác nhận lại
+            tvOSLauncherProgressText = "Đang đặt tvOS / tvMacOS làm Home mặc định…"
+            let setCmd = "cmd package set-home-activity \(targetComponent)"
+            log(.command, "adb shell \(setCmd)", command: setCmd)
+            let setOut = (try? await activeClient.executeShell(setCmd, timeout: 10)) ?? ""
+            let setTrimmed = setOut.trimmingCharacters(in: .whitespacesAndNewlines)
+            let setFailed = setTrimmed.localizedCaseInsensitiveContains("error") || setTrimmed.localizedCaseInsensitiveContains("exception")
+            lines.append("\(setFailed ? "✗" : "✓") \(setCmd)")
+
+            let verifiedAfter = await detectActiveHomeComponent(using: activeClient)
+            if !verifiedAfter.isEmpty {
+                currentLauncher = verifiedAfter
+                lines.append("Kiểm tra sau khi đổi: \(verifiedAfter)")
+            } else if !setFailed {
+                currentLauncher = targetComponent
+            }
+
+            // 8. Mở ngay giao diện tvOS / tvMacOS lên TV
+            _ = try? await activeClient.executeShell("am start -n \(targetComponent)", timeout: 8)
+            log(.output, "Đã cài & kích hoạt tvOS / tvMacOS Launcher.")
+            return (true, "Đã cài tvOS / tvMacOS Launcher & chuyển Home!\n\n" + lines.joined(separator: "\n"))
+        } catch {
+            let msg = "Lỗi cài tvOS-Launcher: \(error.localizedDescription)"
+            log(.error, msg)
+            return (false, msg)
+        }
+    }
+
+    func uninstallTVOSLauncherAndRestore() async -> (Bool, String) {
+        guard let box = connectedBox else {
+            return (false, "Hãy kết nối ADB trước.")
+        }
+        isInstallingTVOSLauncher = true
+        tvOSLauncherProgressText = "Đang khôi phục Launcher gốc & gỡ tvOS-Launcher…"
+        defer {
+            isInstallingTVOSLauncher = false
+            tvOSLauncherProgressText = ""
+        }
+        do {
+            let activeClient: DirectADBClient
+            if let existing = client, existing.isConnected {
+                activeClient = existing
+            } else {
+                let fresh = try await makeClient(host: box.host, port: box.port, timeout: 12)
+                client = fresh
+                activeClient = fresh
+            }
+            var lines: [String] = []
+            for pkg in Self.defaultLauncherPackages {
+                let out = (try? await activeClient.executeShell("pm enable \(pkg)", timeout: 8)) ?? ""
+                let trimmed = out.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    lines.append("• pm enable \(pkg) → \(trimmed)")
+                }
+            }
+            let unOut = (try? await activeClient.executeShell("pm uninstall \(Self.tvOSLauncherPackage)", timeout: 15)) ?? ""
+            lines.append("• Gỡ \(Self.tvOSLauncherPackage): \(unOut.trimmingCharacters(in: .whitespacesAndNewlines))")
+
+            let verified = await detectActiveHomeComponent(using: activeClient)
+            currentLauncher = verified
+            if !verified.isEmpty {
+                lines.append("Launcher hiện tại: \(verified)")
+            }
+            log(.info, "Đã gỡ tvOS-Launcher và khôi phục Launcher gốc.")
+            return (true, lines.joined(separator: "\n"))
+        } catch {
+            let msg = "Lỗi khôi phục: \(error.localizedDescription)"
+            log(.error, msg)
+            return (false, msg)
         }
     }
 
