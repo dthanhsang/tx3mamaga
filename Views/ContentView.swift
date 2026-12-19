@@ -295,6 +295,7 @@ struct ContentView: View {
     @State private var showInstallHistorySheet = false
     @State private var teamNameInput = ""
     @State private var teamCodeInput = ""
+    @State private var isKeyboardVisible = false
     @State private var searchText = ""
 
     @State private var commandText = "getprop ro.product.model"
@@ -472,7 +473,10 @@ struct ContentView: View {
                 .onTapGesture { hideKeyboard() }
             }
 
-            bottomDock
+            if !isKeyboardVisible {
+                bottomDock
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
 
             if let actionItem = selectedInstallForAction {
                 installActionSheetOverlay(item: actionItem)
@@ -513,6 +517,13 @@ struct ContentView: View {
             }
             if teamSync.isConfigured && teamSync.isInTeam {
                 Task { _ = await teamSync.syncNow(store: store, silent: true) }
+            }
+            teamSync.startAutoPolling(store: store)
+            NotificationCenter.default.addObserver(forName: UIResponder.keyboardWillShowNotification, object: nil, queue: .main) { _ in
+                withAnimation(.easeOut(duration: 0.18)) { isKeyboardVisible = true }
+            }
+            NotificationCenter.default.addObserver(forName: UIResponder.keyboardWillHideNotification, object: nil, queue: .main) { _ in
+                withAnimation(.easeOut(duration: 0.18)) { isKeyboardVisible = false }
             }
             Task { _ = await locationService.requestCurrentLocation() }
         }
@@ -1051,7 +1062,7 @@ struct ContentView: View {
             }
 
             VStack(alignment: .leading, spacing: 1) {
-                Text("DTS ADB")
+                Text("DTS")
                     .font(.system(size: 19, weight: .bold))
                     .foregroundColor(FBTheme.blue)
                 HStack(spacing: 5) {
@@ -1136,6 +1147,7 @@ struct ContentView: View {
         .padding(.top, 6)
         .padding(.bottom, 14)
         .background(.ultraThinMaterial)
+        .ignoresSafeArea(.keyboard, edges: .bottom)
         .overlay(alignment: .top) {
             Rectangle().fill(FBTheme.border).frame(height: 0.8)
         }
@@ -3097,6 +3109,9 @@ struct ContentView: View {
                     withAnimation(.easeOut(duration: 0.15)) {
                         installSubTab = sub
                     }
+                    if sub == .list && teamSync.isInTeam && teamSync.isOnline {
+                        Task { await teamSync.pullAndMergeSilent(store: store) }
+                    }
                 } label: {
                     Text(label)
                         .font(.system(size: 13, weight: .bold))
@@ -4568,7 +4583,7 @@ struct ContentView: View {
                     .foregroundColor(.white)
             }
 
-            Text("DTS ADB")
+            Text("DTS")
                 .font(.system(size: 22, weight: .bold))
                 .foregroundColor(FBTheme.blue)
 
@@ -4639,47 +4654,11 @@ struct ContentView: View {
                     }
             }
 
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Firebase Project ID")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundColor(FBTheme.textSecondary)
-                TextField("dts-1f1a8", text: $teamSync.projectId)
-                    .font(.system(size: 13, design: .monospaced))
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                    .background(FBTheme.inputBg)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-            }
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Firebase Web API Key (dán 1 lần)")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundColor(FBTheme.textSecondary)
-                SecureField("AIzaSy…", text: $teamSync.webAPIKey)
-                    .font(.system(size: 13, design: .monospaced))
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                    .background(FBTheme.inputBg)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-            }
-
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(teamSync.isConfigured ? FBTheme.green : FBTheme.amber)
-                    .frame(width: 7, height: 7)
-                Text(teamSync.isConfigured ? "Đã cấu hình Firebase (\(teamSync.projectId)) — tự đồng bộ khi có mạng." : "Chưa dán Web API Key — dữ liệu vẫn lưu an toàn trên máy.")
-                    .font(.system(size: 11))
-                    .foregroundColor(FBTheme.textSecondary)
-            }
         }
         .fbCardStyle()
 
         VStack(alignment: .leading, spacing: 8) {
-            Label("Tính năng nổi bật (DTS ADB 6.6)", systemImage: "sparkles")
+            Label("Tính năng nổi bật (DTS 6.8)", systemImage: "sparkles")
                 .font(.system(size: 15, weight: .bold))
                 .foregroundColor(FBTheme.textPrimary)
 

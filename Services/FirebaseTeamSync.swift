@@ -43,6 +43,7 @@ final class FirebaseTeamSync: ObservableObject {
     private let pathMonitor = NWPathMonitor()
     private let monitorQueue = DispatchQueue(label: "dts.adb.firebase.netmon")
     private var autoFlushHandler: (() async -> Void)?
+    private var pollTask: Task<Void, Never>?
 
     private static let projectIdKey = "dts.fb.projectId.v1"
     private static let apiKeyKey = "dts.fb.apiKey.v1"
@@ -99,6 +100,19 @@ final class FirebaseTeamSync: ObservableObject {
         autoFlushHandler = handler
     }
 
+    func startAutoPolling(store: BoxStore) {
+        pollTask?.cancel()
+        pollTask = Task { [weak self, weak store] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 12_000_000_000)
+                guard !Task.isCancelled, let self, let store else { break }
+                if self.isConfigured && self.isInTeam && self.isOnline && !self.isSyncing {
+                    await self.pullAndMergeSilent(store: store)
+                }
+            }
+        }
+    }
+
     func markPendingSync() {
         guard isInTeam else { return }
         hasPendingSync = true
@@ -126,6 +140,7 @@ final class FirebaseTeamSync: ObservableObject {
     }
 
     deinit {
+        pollTask?.cancel()
         pathMonitor.cancel()
     }
 
@@ -326,7 +341,7 @@ final class FirebaseTeamSync: ObservableObject {
         return res
     }
 
-    private func pullAndMergeSilent(store: BoxStore) async {
+    func pullAndMergeSilent(store: BoxStore) async {
         guard let token = try? await ensureAnonymousAuth(),
               let url = firestoreDocURL(code: teamCode) else { return }
         var req = URLRequest(url: url, timeoutInterval: 12)
