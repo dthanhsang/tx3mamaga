@@ -47,7 +47,7 @@ final class NetworkScanner: ObservableObject {
         let env = Self.detectNetworkEnvironment()
         self.hotspotInfo = env.hotspot
         self.wifiInfo = env.wifi
-        if let hs = env.hotspot, (preferHotspotWhenBothActive || env.wifi == nil) {
+        if let hs = env.hotspot {
             self.connectionMode = .hotspot
             self.detectedLocalIP = hs.ipAddress
             self.subnetPrefix = hs.subnetPrefix
