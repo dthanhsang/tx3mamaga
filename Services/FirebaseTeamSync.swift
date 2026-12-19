@@ -8,6 +8,7 @@ struct TeamMember: Identifiable, Codable, Hashable {
     let displayName: String
     let isOwner: Bool
     let joinedAt: Date
+    var lastActiveAt: Date?
 }
 
 struct OwnedTeamInfo: Identifiable, Codable, Hashable {
@@ -406,6 +407,12 @@ final class FirebaseTeamSync: ObservableObject {
             f.dateFormat = "dd/MM/yyyy HH:mm"
             let nowReadable = f.string(from: .now)
 
+            if !uid.isEmpty {
+                let others = members.filter { $0.uid != uid }
+                let existing = members.first(where: { $0.uid == uid })
+                let me = TeamMember(uid: uid, displayName: effectiveActorName, isOwner: isOwner, joinedAt: existing?.joinedAt ?? .now, lastActiveAt: .now)
+                members = (others + [me]).sorted { ($0.isOwner ? 0 : 1) < ($1.isOwner ? 0 : 1) }
+            }
             let activeCount = store.installations.filter { $0.actionType != .retrieve }.count
             let retrievedCount = store.installations.filter { $0.actionType == .retrieve }.count
 
@@ -594,6 +601,77 @@ final class FirebaseTeamSync: ObservableObject {
         let (ok, msg) = await pushSnapshotInternal(store: store, createNew: false)
         if ok {
             return (true, "Đã mời \(member.displayName) ra khỏi nhóm.")
+        }
+        return (false, msg)
+    }
+
+    func formatLastActive(_ date: Date?) -> String {
+        guard let date else { return "Đã tham gia" }
+        let diff = max(0, Int(Date().timeIntervalSince(date)))
+        if diff < 120 { return "Online • Vừa xong" }
+        if diff < 3600 { return "\(diff / 60) phút trước" }
+        if diff < 86400 { return "\(diff / 3600) giờ trước" }
+        return "\(diff / 86400) ngày trước"
+    }
+
+    func deleteOwnedTeam(code: String) {
+        ownedTeams.removeAll { $0.code == code }
+        persistOwnedTeams()
+    }
+
+    func transferOwnership(to target: TeamMember, store: BoxStore) async -> (Bool, String) {
+        guard isInTeam, isOwner else { return (false, "Chỉ Trưởng nhóm mới có quyền chuyển quyền.") }
+        isSyncing = true
+        defer { isSyncing = false }
+        members = members.map {
+            TeamMember(uid: $0.uid, displayName: $0.displayName, isOwner: ($0.uid == target.uid), joinedAt: $0.joinedAt, lastActiveAt: $0.lastActiveAt)
+        }.sorted { ($0.isOwner ? 0 : 1) < ($1.isOwner ? 0 : 1) }
+        isOwner = false
+        saveTeamMeta()
+        guard let token = try? await ensureAnonymousAuth(),
+              let url = firestoreDocURL(code: teamCode) else { return (false, "Lỗi xác thực Firebase.") }
+        let enc = JSONEncoder()
+        enc.dateEncodingStrategy = .iso8601
+        let memStr = String(data: (try? enc.encode(members)) ?? Data("[]".utf8), encoding: .utf8) ?? "[]"
+        let fields: [String: Any] = [
+            "ownerUid": ["stringValue": target.uid],
+            "membersJson": ["stringValue": memStr]
+        ]
+        guard let body = try? JSONSerialization.data(withJSONObject: ["fields": fields]) else { return (false, "Lỗi dữ liệu.") }
+        var patchURL = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        patchURL?.queryItems = [
+            URLQueryItem(name: "updateMask.fieldPaths", value: "ownerUid"),
+            URLQueryItem(name: "updateMask.fieldPaths", value: "membersJson")
+        ]
+        guard let finalURL = patchURL?.url else { return (false, "URL không hợp lệ.") }
+        var req = URLRequest(url: finalURL, timeoutInterval: 15)
+        req.httpMethod = "PATCH"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.httpBody = body
+        guard let (_, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            return (false, "Không cập nhật được quyền Trưởng nhóm.")
+        }
+        return (true, "Đã chuyển quyền Trưởng nhóm cho \(target.displayName).")
+    }
+
+    func rotateTeamCode(store: BoxStore) async -> (Bool, String) {
+        guard isInTeam, isOwner else { return (false, "Chỉ Trưởng nhóm mới đổi được mã mời.") }
+        isSyncing = true
+        defer { isSyncing = false }
+        let oldCode = teamCode
+        let newCode = Self.generate6DigitCode()
+        teamCode = newCode
+        if let idx = ownedTeams.firstIndex(where: { $0.code == oldCode }) {
+            let old = ownedTeams[idx]
+            ownedTeams[idx] = OwnedTeamInfo(code: newCode, name: old.name, adminPin: old.adminPin, createdAt: old.createdAt)
+            persistOwnedTeams()
+        }
+        saveTeamMeta()
+        let (ok, msg) = await pushSnapshotInternal(store: store, createNew: true)
+        if ok {
+            return (true, "Đã đổi mã mời nhóm: \(oldCode) → \(newCode)")
         }
         return (false, msg)
     }

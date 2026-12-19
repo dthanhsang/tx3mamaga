@@ -579,8 +579,9 @@ struct ContentView: View {
             ActivityView(activityItems: [item.url])
         }
         .sheet(isPresented: $showCameraPicker) {
-            ImagePickerSheet(sourceType: .camera) { image in
-                handlePickedMACImage(image)
+            LiveMACScannerSheet { detected in
+                installMAC = detected
+                showNotice("Đã quét thấy MAC", "Địa chỉ MAC đã tự động điền: \(detected)")
             }
         }
         .sheet(isPresented: $showPhotoPicker) {
@@ -2628,6 +2629,91 @@ struct ContentView: View {
 
     @ViewBuilder
     private var backupTabContent: some View {
+        // Dashboard thống kê nhanh & tổng kết ca (copy Zalo/Telegram)
+        VStack(alignment: .leading, spacing: 8) {
+            let active = store.installations.filter { $0.actionType != .retrieve }
+            let retrieved = store.installations.filter { $0.actionType == .retrieve }.count
+            let todayCount = store.installations.filter { Date().timeIntervalSince($0.installedAt) <= 86400 }.count
+            let weekCount = store.installations.filter { Date().timeIntervalSince($0.installedAt) <= 7 * 86400 }.count
+            let groupedByMember = Dictionary(grouping: store.installationHistory) { ($0.updatedBy?.isEmpty == false ? $0.updatedBy! : "Ẩn danh") }
+                .map { ($0.key, $0.value.count) }
+                .sorted { $0.1 > $1.1 }
+
+            Text("Thống kê nhanh & Tổng kết ca")
+                .font(.system(size: 14.5, weight: .bold))
+                .foregroundColor(FBTheme.textPrimary)
+            Text("Hôm nay: \(todayCount) • 7 ngày: \(weekCount) • Đã thu hồi: \(retrieved)")
+                .font(.system(size: 12))
+                .foregroundColor(FBTheme.textSecondary)
+
+            ForEach(BoxServiceType.allCases) { svc in
+                let c = active.filter { $0.service == svc }.count
+                let ratio = active.isEmpty ? 0.0 : Double(c) / Double(active.count)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack {
+                        Text(svc.rawValue).font(.system(size: 11.5)).foregroundColor(FBTheme.textPrimary)
+                        Spacer()
+                        Text("\(c)").font(.system(size: 11.5, weight: .bold)).foregroundColor(FBTheme.blue)
+                    }
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(FBTheme.blueSoft).frame(height: 5)
+                            Capsule().fill(FBTheme.blue).frame(width: geo.size.width * ratio, height: 5)
+                        }
+                    }.frame(height: 5)
+                }
+            }
+
+            if !groupedByMember.isEmpty {
+                Text("Hoạt động theo thành viên")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundColor(FBTheme.textPrimary)
+                    .padding(.top, 4)
+                ForEach(groupedByMember.prefix(5), id: \.0) { name, cnt in
+                    HStack {
+                        Text(name).font(.system(size: 11.5)).foregroundColor(FBTheme.textSecondary)
+                        Spacer()
+                        Text("\(cnt) thao tác").font(.system(size: 11.5, weight: .semibold)).foregroundColor(FBTheme.textPrimary)
+                    }
+                }
+            }
+
+            Button {
+                let df = DateFormatter()
+                df.dateFormat = "dd/MM/yyyy HH:mm"
+                var lines = [
+                    "BÁO CÁO CA LÀM VIỆC DTS (\(df.string(from: .now)))",
+                    "- Hôm nay: \(todayCount) | 7 ngày: \(weekCount) | Tổng: \(store.installations.count)",
+                    "- Đang chạy: \(active.count) | Đã thu hồi: \(retrieved)",
+                    "Theo dịch vụ:"
+                ]
+                for svc in BoxServiceType.allCases {
+                    lines.append("• \(svc.rawValue): \(active.filter { $0.service == svc }.count)")
+                }
+                if !groupedByMember.isEmpty {
+                    lines.append("Theo thành viên:")
+                    for (name, cnt) in groupedByMember.prefix(5) {
+                        lines.append("• \(name): \(cnt) thao tác")
+                    }
+                }
+                UIPasteboard.general.string = lines.joined(separator: "\n")
+                showToast("Đã sao chép tổng kết ca làm việc", style: .success)
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "doc.on.doc.fill")
+                    Text("Copy tổng kết ca (Zalo / Telegram)")
+                }
+                .font(.system(size: 12.5, weight: .bold))
+                .foregroundColor(.white)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 9)
+                .background(FBTheme.blue)
+                .clipShape(RoundedRectangle(cornerRadius: 9))
+            }
+            .padding(.top, 4)
+        }
+        .fbCardStyle()
+
         HStack(spacing: 6) {
             ForEach(BackupSubTab.allCases) { sub in
                 let active = backupSubTab == sub
@@ -3300,6 +3386,28 @@ struct ContentView: View {
                 .padding(.vertical, 9)
                 .background(FBTheme.inputBg)
                 .clipShape(RoundedRectangle(cornerRadius: 8))
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(["Khách hẹn lắp lại", "Dây HDMI lỗi", "Nguồn yếu", "Mạng chập chờn"], id: \.self) { tag in
+                        Button {
+                            if installNote.isEmpty {
+                                installNote = tag
+                            } else if !installNote.contains(tag) {
+                                installNote += ", \(tag)"
+                            }
+                        } label: {
+                            Text(tag)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundColor(FBTheme.blue)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(FBTheme.blueSoft)
+                                .clipShape(Capsule())
+                        }
+                    }
+                }
+            }
 
             Button {
                 saveNewInstallation()
@@ -4083,8 +4191,9 @@ struct ContentView: View {
         }
         .preferredColorScheme(isDarkMode ? .dark : .light)
         .sheet(isPresented: $showEditCameraPicker) {
-            ImagePickerSheet(sourceType: .camera) { image in
-                handleEditPickedMACImage(image)
+            LiveMACScannerSheet { detected in
+                editNewMAC = detected
+                showEditBanner("Đã quét thấy MAC: \(detected)", style: .success)
             }
         }
         .sheet(isPresented: $showEditPhotoPicker) {
@@ -4434,6 +4543,23 @@ struct ContentView: View {
                     }
                     .disabled(teamSync.isSyncing)
 
+                    if teamSync.isOwner {
+                        Button {
+                            Task {
+                                let (ok, msg) = await teamSync.rotateTeamCode(store: store)
+                                showToast(msg, style: ok ? .success : .error)
+                            }
+                        } label: {
+                            Text("Đổi mã")
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundColor(FBTheme.amber)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 9)
+                                .background(FBTheme.amber.opacity(0.14))
+                                .clipShape(RoundedRectangle(cornerRadius: 9))
+                        }
+                    }
+
                     Button {
                         teamSync.leaveTeam()
                         showToast("Đã rời nhóm (dữ liệu trên máy vẫn giữ nguyên)", style: .info)
@@ -4473,25 +4599,41 @@ struct ContentView: View {
                                 Text(member.displayName + (member.uid == teamSync.uid ? " (Bạn)" : ""))
                                     .font(.system(size: 13, weight: .semibold))
                                     .foregroundColor(FBTheme.textPrimary)
-                                Text(member.isOwner ? "Trưởng nhóm" : "Thành viên")
+                                Text("\(member.isOwner ? "Trưởng nhóm" : "Thành viên") • \(teamSync.formatLastActive(member.lastActiveAt))")
                                     .font(.system(size: 10.5, weight: .semibold))
                                     .foregroundColor(member.isOwner ? FBTheme.amber : FBTheme.blue)
                             }
                             Spacer()
                             if teamSync.isOwner && !member.isOwner && member.uid != teamSync.uid {
-                                Button {
-                                    Task {
-                                        let (ok, msg) = await teamSync.kickMember(member, store: store)
-                                        showToast(msg, style: ok ? .success : .error)
+                                HStack(spacing: 6) {
+                                    Button {
+                                        Task {
+                                            let (ok, msg) = await teamSync.transferOwnership(to: member, store: store)
+                                            showToast(msg, style: ok ? .success : .error)
+                                        }
+                                    } label: {
+                                        Text("Trao quyền")
+                                            .font(.system(size: 11, weight: .bold))
+                                            .foregroundColor(FBTheme.blue)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 6)
+                                            .background(FBTheme.blueSoft)
+                                            .clipShape(Capsule())
                                     }
-                                } label: {
-                                    Text("Kích")
-                                        .font(.system(size: 11.5, weight: .bold))
-                                        .foregroundColor(FBTheme.red)
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 6)
-                                        .background(FBTheme.redSoft)
-                                        .clipShape(Capsule())
+                                    Button {
+                                        Task {
+                                            let (ok, msg) = await teamSync.kickMember(member, store: store)
+                                            showToast(msg, style: ok ? .success : .error)
+                                        }
+                                    } label: {
+                                        Text("Kích")
+                                            .font(.system(size: 11, weight: .bold))
+                                            .foregroundColor(FBTheme.red)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 6)
+                                            .background(FBTheme.redSoft)
+                                            .clipShape(Capsule())
+                                    }
                                 }
                             }
                         }
