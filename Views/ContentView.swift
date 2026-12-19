@@ -3515,7 +3515,7 @@ struct ContentView: View {
             .padding(.top, 10)
             .padding(.bottom, 28)
             .background(.ultraThinMaterial)
-            .background(FBTheme.cardBg.opacity(0.65))
+            .background(FBTheme.card.opacity(0.65))
             .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 24, style: .continuous)
@@ -3780,7 +3780,7 @@ struct ContentView: View {
                         }
                         .padding(12)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(FBTheme.cardBg)
+                        .background(FBTheme.card)
                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                         .overlay(
                             RoundedRectangle(cornerRadius: 12, style: .continuous)
