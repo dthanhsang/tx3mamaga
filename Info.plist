@@ -3,13 +3,13 @@
 <plist version="1.0">
 <dict>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>ADB BOX tìm Android Box trong mạng Wi-Fi nội bộ và kết nối để gửi lệnh ADB và điều khiển trực tiếp.</string>
+    <string>DTS ADB tìm Android Box trong mạng Wi-Fi nội bộ và kết nối để gửi lệnh ADB và điều khiển trực tiếp.</string>
     <key>NSLocationWhenInUseUsageDescription</key>
-    <string>ADB BOX dùng vị trí iPhone để gắn tọa độ và địa chỉ cho từng Android Box khi lưu và xuất báo cáo Excel.</string>
+    <string>DTS ADB dùng vị trí iPhone để gắn tọa độ và địa chỉ cho từng Android Box khi lưu và xuất báo cáo Excel.</string>
     <key>NSCameraUsageDescription</key>
-    <string>ADB BOX dùng camera để chụp nhãn và tự động quét địa chỉ MAC của Android Box.</string>
+    <string>DTS ADB dùng camera để chụp nhãn và tự động quét địa chỉ MAC của Android Box.</string>
     <key>NSPhotoLibraryUsageDescription</key>
-    <string>ADB BOX truy cập ảnh để chọn ảnh nhãn và tự động quét địa chỉ MAC của Android Box.</string>
+    <string>DTS ADB truy cập ảnh để chọn ảnh nhãn và tự động quét địa chỉ MAC của Android Box.</string>
     <key>UILaunchScreen</key>
     <dict/>
     <key>UIUserInterfaceStyle</key>

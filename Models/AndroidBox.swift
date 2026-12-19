@@ -114,11 +114,23 @@ enum BoxServiceType: String, CaseIterable, Identifiable, Codable {
     var id: String { rawValue }
 }
 
+enum InstallationActionType: String, CaseIterable, Identifiable, Codable {
+    case newInstall = "Lắp đặt mới"
+    case retrieve = "Thu hồi box"
+    case replaceFaulty = "Thay thế box lỗi"
+    case switchService = "Chuyển đổi dịch vụ"
+
+    var id: String { rawValue }
+}
+
 struct BoxInstallation: Identifiable, Codable, Hashable {
     var id: UUID = UUID()
+    var actionType: InstallationActionType = .newInstall
     var address: String
     var macAddress: String
+    var oldMacAddress: String?
     var service: BoxServiceType
+    var previousService: BoxServiceType?
     var room: String?
     var email: String?
     var note: String?
@@ -134,6 +146,57 @@ struct BoxInstallation: Identifiable, Codable, Hashable {
         guard let latitude, let longitude else { return nil }
         return URL(string: "https://maps.google.com/?q=\(latitude),\(longitude)")
     }
+
+    enum CodingKeys: String, CodingKey {
+        case id, actionType, address, macAddress, oldMacAddress, service, previousService, room, email, note, latitude, longitude, installedAt
+    }
+
+    init(
+        id: UUID = UUID(),
+        actionType: InstallationActionType = .newInstall,
+        address: String,
+        macAddress: String,
+        oldMacAddress: String? = nil,
+        service: BoxServiceType,
+        previousService: BoxServiceType? = nil,
+        room: String? = nil,
+        email: String? = nil,
+        note: String? = nil,
+        latitude: Double? = nil,
+        longitude: Double? = nil,
+        installedAt: Date = .now
+    ) {
+        self.id = id
+        self.actionType = actionType
+        self.address = address
+        self.macAddress = macAddress
+        self.oldMacAddress = oldMacAddress
+        self.service = service
+        self.previousService = previousService
+        self.room = room
+        self.email = email
+        self.note = note
+        self.latitude = latitude
+        self.longitude = longitude
+        self.installedAt = installedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        actionType = try c.decodeIfPresent(InstallationActionType.self, forKey: .actionType) ?? .newInstall
+        address = try c.decode(String.self, forKey: .address)
+        macAddress = try c.decode(String.self, forKey: .macAddress)
+        oldMacAddress = try c.decodeIfPresent(String.self, forKey: .oldMacAddress)
+        service = try c.decode(BoxServiceType.self, forKey: .service)
+        previousService = try c.decodeIfPresent(BoxServiceType.self, forKey: .previousService)
+        room = try c.decodeIfPresent(String.self, forKey: .room)
+        email = try c.decodeIfPresent(String.self, forKey: .email)
+        note = try c.decodeIfPresent(String.self, forKey: .note)
+        latitude = try c.decodeIfPresent(Double.self, forKey: .latitude)
+        longitude = try c.decodeIfPresent(Double.self, forKey: .longitude)
+        installedAt = try c.decodeIfPresent(Date.self, forKey: .installedAt) ?? .now
+    }
 }
 
 struct ADBMacro: Identifiable, Codable, Hashable {
@@ -143,7 +206,7 @@ struct ADBMacro: Identifiable, Codable, Hashable {
 }
 
 struct BoxBackupPayload: Codable {
-    var app: String = "ADB BOX"
+    var app: String = "DTS ADB"
     var version: Int = 3
     var exportedAt: Date = .now
     var boxes: [AndroidBox]

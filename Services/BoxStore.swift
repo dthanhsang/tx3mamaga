@@ -7,6 +7,9 @@ enum ExportDateRange: String, CaseIterable, Identifiable {
     case today = "Hôm nay"
     case last7Days = "7 ngày"
     case last30Days = "30 ngày"
+    case last90Days = "90 ngày"
+    case last1Year = "1 năm"
+    case custom = "Tuỳ chỉnh"
 
     var id: String { rawValue }
 }
@@ -334,7 +337,7 @@ final class BoxStore: ObservableObject {
 
     // MARK: - Date Filtering
 
-    func boxes(in range: ExportDateRange) -> [AndroidBox] {
+    func boxes(in range: ExportDateRange, customStart: Date? = nil, customEnd: Date? = nil) -> [AndroidBox] {
         let now = Date()
         let cal = Calendar.current
         switch range {
@@ -348,10 +351,24 @@ final class BoxStore: ObservableObject {
         case .last30Days:
             guard let cutoff = cal.date(byAdding: .day, value: -30, to: now) else { return boxes }
             return boxes.filter { ($0.completedAt ?? $0.lastSeen) >= cutoff }
+        case .last90Days:
+            guard let cutoff = cal.date(byAdding: .day, value: -90, to: now) else { return boxes }
+            return boxes.filter { ($0.completedAt ?? $0.lastSeen) >= cutoff }
+        case .last1Year:
+            guard let cutoff = cal.date(byAdding: .year, value: -1, to: now) else { return boxes }
+            return boxes.filter { ($0.completedAt ?? $0.lastSeen) >= cutoff }
+        case .custom:
+            let start = customStart.map { cal.startOfDay(for: $0) } ?? .distantPast
+            let endBase = customEnd.map { cal.startOfDay(for: $0) } ?? now
+            let end = cal.date(byAdding: DateComponents(day: 1, second: -1), to: endBase) ?? endBase
+            return boxes.filter {
+                let d = $0.completedAt ?? $0.lastSeen
+                return d >= start && d <= end
+            }
         }
     }
 
-    func installations(in range: ExportDateRange) -> [BoxInstallation] {
+    func installations(in range: ExportDateRange, customStart: Date? = nil, customEnd: Date? = nil) -> [BoxInstallation] {
         let now = Date()
         let cal = Calendar.current
         switch range {
@@ -365,6 +382,17 @@ final class BoxStore: ObservableObject {
         case .last30Days:
             guard let cutoff = cal.date(byAdding: .day, value: -30, to: now) else { return installations }
             return installations.filter { $0.installedAt >= cutoff }
+        case .last90Days:
+            guard let cutoff = cal.date(byAdding: .day, value: -90, to: now) else { return installations }
+            return installations.filter { $0.installedAt >= cutoff }
+        case .last1Year:
+            guard let cutoff = cal.date(byAdding: .year, value: -1, to: now) else { return installations }
+            return installations.filter { $0.installedAt >= cutoff }
+        case .custom:
+            let start = customStart.map { cal.startOfDay(for: $0) } ?? .distantPast
+            let endBase = customEnd.map { cal.startOfDay(for: $0) } ?? now
+            let end = cal.date(byAdding: DateComponents(day: 1, second: -1), to: endBase) ?? endBase
+            return installations.filter { $0.installedAt >= start && $0.installedAt <= end }
         }
     }
 
@@ -520,10 +548,10 @@ final class BoxStore: ObservableObject {
 
     // MARK: - Export Excel thật (.xlsx OpenXML có tô màu, canh cột, AutoFilter)
 
-    func exportExcelXLSXData(range: ExportDateRange = .all) -> Data {
+    func exportExcelXLSXData(range: ExportDateRange = .all, customStart: Date? = nil, customEnd: Date? = nil) -> Data {
         let formatter = DateFormatter()
         formatter.dateFormat = "dd/MM/yyyy HH:mm"
-        let list = boxes(in: range)
+        let list = boxes(in: range, customStart: customStart, customEnd: customEnd)
 
         let headers = [
             "STT", "Tên hiển thị", "IP", "Cổng", "Địa chỉ MAC", "Trạng thái",
@@ -558,38 +586,126 @@ final class BoxStore: ObservableObject {
         return XLSXExporter.buildWorkbook(sheetName: "BaoCao ADB", headers: headers, rows: rows, columnWidths: widths)
     }
 
-    func exportInstallationsExcelXLSXData(range: ExportDateRange = .all) -> Data {
+    func findDuplicateInstallations(for mac: String) -> [BoxInstallation] {
+        let normalized = mac.uppercased().filter { $0.isLetter || $0.isNumber }
+        guard normalized.count >= 6 else { return [] }
+        return installations.filter { item in
+            let existingNorm = item.macAddress.uppercased().filter { $0.isLetter || $0.isNumber }
+            let oldNorm = (item.oldMacAddress ?? "").uppercased().filter { $0.isLetter || $0.isNumber }
+            return existingNorm == normalized || (!oldNorm.isEmpty && oldNorm == normalized)
+        }
+    }
+
+    private func buildADBSheet(range: ExportDateRange, customStart: Date?, customEnd: Date?) -> XLSXExporter.SheetSpec {
         let formatter = DateFormatter()
         formatter.dateFormat = "dd/MM/yyyy HH:mm"
-        let list = installations(in: range)
+        let list = boxes(in: range, customStart: customStart, customEnd: customEnd)
 
         let headers = [
-            "STT", "Địa chỉ lắp đặt", "Phòng", "Địa chỉ MAC", "Dịch vụ chạy",
-            "Email", "Ghi chú", "Thời gian lắp đặt", "Vĩ độ", "Kinh độ", "Link Google Maps"
+            "STT", "Tên hiển thị", "IP", "Cổng", "Địa chỉ MAC", "Trạng thái",
+            "Ghi chú", "Thời gian hoàn tất", "Địa chỉ vị trí", "Vĩ độ", "Kinh độ", "Link Google Maps"
         ]
-        let widths: [Double] = [6, 36, 12, 20, 22, 24, 24, 18, 12, 12, 34]
+        let widths: [Double] = [6, 22, 16, 8, 20, 16, 24, 18, 34, 12, 12, 34]
 
-        let rows: [[XLSXExporter.Cell]] = list.enumerated().map { index, item in
-            let latStr = item.latitude.map { String(format: "%.6f", $0) } ?? ""
-            let lonStr = item.longitude.map { String(format: "%.6f", $0) } ?? ""
-            let mapStr = item.mapsURL?.absoluteString ?? ""
-
+        let rows: [[XLSXExporter.Cell]] = list.enumerated().map { index, box in
+            let status = box.isCompleted ? "Đã làm xong" : "Chưa làm"
+            let statusStyle = box.isCompleted ? 2 : 3
             return [
                 XLSXExporter.Cell(String(index + 1)),
+                XLSXExporter.Cell(box.displayTitle),
+                XLSXExporter.Cell(box.host),
+                XLSXExporter.Cell(String(box.port)),
+                XLSXExporter.Cell(box.macAddress ?? ""),
+                XLSXExporter.Cell(status, style: statusStyle),
+                XLSXExporter.Cell(box.note ?? ""),
+                XLSXExporter.Cell(box.completedAt.map { formatter.string(from: $0) } ?? ""),
+                XLSXExporter.Cell(box.locationName ?? ""),
+                XLSXExporter.Cell(box.latitude.map { String(format: "%.6f", $0) } ?? ""),
+                XLSXExporter.Cell(box.longitude.map { String(format: "%.6f", $0) } ?? ""),
+                XLSXExporter.Cell(box.mapsURL?.absoluteString ?? "")
+            ]
+        }
+        return XLSXExporter.SheetSpec(name: "BaoCao ADB", headers: headers, rows: rows, columnWidths: widths)
+    }
+
+    private func buildInstallSheet(range: ExportDateRange, customStart: Date?, customEnd: Date?) -> XLSXExporter.SheetSpec {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "dd/MM/yyyy HH:mm"
+        let list = installations(in: range, customStart: customStart, customEnd: customEnd)
+
+        let headers = [
+            "STT", "Loại tác vụ", "Địa chỉ lắp đặt", "Phòng", "Địa chỉ MAC", "MAC cũ / DV cũ",
+            "Dịch vụ chạy", "Email", "Ghi chú", "Thời gian", "Vĩ độ", "Kinh độ", "Link Google Maps"
+        ]
+        let widths: [Double] = [6, 20, 34, 12, 20, 22, 22, 24, 24, 18, 12, 12, 34]
+
+        let rows: [[XLSXExporter.Cell]] = list.enumerated().map { index, item in
+            let prevDetail: String
+            switch item.actionType {
+            case .replaceFaulty:
+                prevDetail = item.oldMacAddress ?? ""
+            case .switchService:
+                prevDetail = item.previousService?.rawValue ?? ""
+            default:
+                prevDetail = ""
+            }
+            let actionStyle: Int = item.actionType == .newInstall ? 2 : (item.actionType == .retrieve ? 3 : 4)
+            return [
+                XLSXExporter.Cell(String(index + 1)),
+                XLSXExporter.Cell(item.actionType.rawValue, style: actionStyle),
                 XLSXExporter.Cell(item.address),
                 XLSXExporter.Cell(item.room ?? ""),
                 XLSXExporter.Cell(item.macAddress),
+                XLSXExporter.Cell(prevDetail),
                 XLSXExporter.Cell(item.service.rawValue, style: 4),
                 XLSXExporter.Cell(item.email ?? ""),
                 XLSXExporter.Cell(item.note ?? ""),
                 XLSXExporter.Cell(formatter.string(from: item.installedAt)),
-                XLSXExporter.Cell(latStr),
-                XLSXExporter.Cell(lonStr),
-                XLSXExporter.Cell(mapStr)
+                XLSXExporter.Cell(item.latitude.map { String(format: "%.6f", $0) } ?? ""),
+                XLSXExporter.Cell(item.longitude.map { String(format: "%.6f", $0) } ?? ""),
+                XLSXExporter.Cell(item.mapsURL?.absoluteString ?? "")
             ]
         }
+        return XLSXExporter.SheetSpec(name: "BaoCao LapDat", headers: headers, rows: rows, columnWidths: widths)
+    }
 
-        return XLSXExporter.buildWorkbook(sheetName: "LapDat Box", headers: headers, rows: rows, columnWidths: widths)
+    func exportInstallationsExcelXLSXData(range: ExportDateRange = .all, customStart: Date? = nil, customEnd: Date? = nil) -> Data {
+        XLSXExporter.buildMultiSheetWorkbook(sheets: [buildInstallSheet(range: range, customStart: customStart, customEnd: customEnd)])
+    }
+
+    func exportCombinedWorkbookXLSXData(range: ExportDateRange = .all, customStart: Date? = nil, customEnd: Date? = nil) -> Data {
+        let adbList = boxes(in: range, customStart: customStart, customEnd: customEnd)
+        let instList = installations(in: range, customStart: customStart, customEnd: customEnd)
+
+        var statsRows: [[XLSXExporter.Cell]] = [
+            [XLSXExporter.Cell("Khoảng thời gian"), XLSXExporter.Cell(range.rawValue, style: 4)],
+            [XLSXExporter.Cell("Tổng Box ADB"), XLSXExporter.Cell(String(adbList.count))],
+            [XLSXExporter.Cell("Box ADB đã làm xong"), XLSXExporter.Cell(String(adbList.filter(\.isCompleted).count), style: 2)],
+            [XLSXExporter.Cell("Box ADB chưa làm"), XLSXExporter.Cell(String(adbList.filter { !$0.isCompleted }.count), style: 3)],
+            [XLSXExporter.Cell("Box ADB có tọa độ GPS"), XLSXExporter.Cell(String(adbList.filter(\.hasLocation).count))],
+            [XLSXExporter.Cell("Tổng bản ghi Lắp đặt / Bảo trì"), XLSXExporter.Cell(String(instList.count), style: 4)]
+        ]
+        for action in InstallationActionType.allCases {
+            let c = instList.filter { $0.actionType == action }.count
+            statsRows.append([XLSXExporter.Cell("Tác vụ: \(action.rawValue)"), XLSXExporter.Cell(String(c))])
+        }
+        for svc in BoxServiceType.allCases {
+            let c = instList.filter { $0.service == svc }.count
+            statsRows.append([XLSXExporter.Cell("Dịch vụ: \(svc.rawValue)"), XLSXExporter.Cell(String(c))])
+        }
+
+        let statsSheet = XLSXExporter.SheetSpec(
+            name: "ThongKe",
+            headers: ["Chỉ tiêu thống kê", "Số lượng / Giá trị"],
+            rows: statsRows,
+            columnWidths: [34, 22]
+        )
+
+        return XLSXExporter.buildMultiSheetWorkbook(sheets: [
+            buildADBSheet(range: range, customStart: customStart, customEnd: customEnd),
+            buildInstallSheet(range: range, customStart: customStart, customEnd: customEnd),
+            statsSheet
+        ])
     }
 
     private static func csvEscape(_ value: String) -> String {

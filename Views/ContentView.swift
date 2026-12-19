@@ -70,6 +70,21 @@ private struct ToastBanner: Identifiable, Equatable {
     let style: ToastStyle
 }
 
+private enum PowerAction: String, Identifiable {
+    case reboot = "Khởi động lại Box"
+    case recovery = "Vào chế độ Recovery"
+    case screenPower = "Tắt / Bật màn hình"
+
+    var id: String { rawValue }
+    var detail: String {
+        switch self {
+        case .reboot: return "Lệnh: adb shell reboot"
+        case .recovery: return "Lệnh: adb shell reboot recovery"
+        case .screenPower: return "Lệnh: adb shell input keyevent 26"
+        }
+    }
+}
+
 private enum InstallSubTab: String, CaseIterable, Identifiable {
     case form = "Nhập mới"
     case list = "Danh sách"
@@ -109,20 +124,24 @@ private enum FBTheme {
     }
 
     static let canvas = adaptive(
-        light: UIColor(red: 0.941, green: 0.949, blue: 0.961, alpha: 1),
-        dark: UIColor(red: 0.094, green: 0.098, blue: 0.102, alpha: 1)
+        light: UIColor(red: 0.914, green: 0.949, blue: 0.988, alpha: 1),
+        dark: UIColor(red: 0.035, green: 0.055, blue: 0.098, alpha: 1)
+    )
+    static let canvasAccent = adaptive(
+        light: UIColor(red: 0.847, green: 0.910, blue: 0.988, alpha: 1),
+        dark: UIColor(red: 0.067, green: 0.118, blue: 0.208, alpha: 1)
     )
     static let card = adaptive(
-        light: .white,
-        dark: UIColor(red: 0.141, green: 0.145, blue: 0.149, alpha: 1)
+        light: UIColor(white: 1.0, alpha: 0.82),
+        dark: UIColor(red: 0.090, green: 0.125, blue: 0.196, alpha: 0.78)
     )
     static let border = adaptive(
-        light: UIColor(red: 0.894, green: 0.902, blue: 0.922, alpha: 1),
-        dark: UIColor(red: 0.227, green: 0.231, blue: 0.235, alpha: 1)
+        light: UIColor(white: 1.0, alpha: 0.88),
+        dark: UIColor(red: 0.50, green: 0.68, blue: 0.95, alpha: 0.22)
     )
     static let inputBg = adaptive(
-        light: UIColor(red: 0.941, green: 0.949, blue: 0.961, alpha: 1),
-        dark: UIColor(red: 0.227, green: 0.231, blue: 0.235, alpha: 1)
+        light: UIColor(red: 0.918, green: 0.945, blue: 0.984, alpha: 0.85),
+        dark: UIColor(red: 0.145, green: 0.192, blue: 0.286, alpha: 0.72)
     )
     static let blue = Color(red: 0.094, green: 0.467, blue: 0.949)       // #1877F2
     static let blueSoft = adaptive(
@@ -194,7 +213,17 @@ struct ContentView: View {
     @State private var logFilter: LogFilter = .all
     @State private var boxFilter: BoxFilter = .all
     @State private var exportRange: ExportDateRange = .all
+    @State private var exportCustomStart: Date = Calendar.current.date(byAdding: .month, value: -1, to: .now) ?? .now
+    @State private var exportCustomEnd: Date = .now
     @State private var installExportRange: ExportDateRange = .all
+    @State private var installCustomStart: Date = Calendar.current.date(byAdding: .month, value: -1, to: .now) ?? .now
+    @State private var installCustomEnd: Date = .now
+    @State private var didManuallyEditInstallAddress = false
+    @State private var installActionType: InstallationActionType = .newInstall
+    @State private var installOldMAC = ""
+    @State private var installPreviousService: BoxServiceType = .international
+    @State private var pendingPowerAction: PowerAction?
+    @State private var pendingDuplicateInstall: BoxInstallation?
     @State private var searchText = ""
 
     @State private var commandText = "getprop ro.product.model"
@@ -332,7 +361,12 @@ struct ContentView: View {
 
     var body: some View {
         ZStack(alignment: .bottom) {
-            FBTheme.canvas.ignoresSafeArea()
+            LinearGradient(
+                colors: [FBTheme.canvas, FBTheme.canvasAccent, FBTheme.canvas],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            .ignoresSafeArea()
 
             VStack(spacing: 0) {
                 headerBar
@@ -468,6 +502,44 @@ struct ContentView: View {
         } message: {
             Text("Toàn bộ dữ liệu và tài khoản đã đăng nhập trong \(pendingClearPkg ?? "") sẽ bị xoá sạch.")
         }
+        .alert(pendingPowerAction?.rawValue ?? "Xác nhận nguồn", isPresented: Binding(
+            get: { pendingPowerAction != nil },
+            set: { if !$0 { pendingPowerAction = nil } }
+        )) {
+            Button("Hủy", role: .cancel) { pendingPowerAction = nil }
+            Button("Thực hiện", role: .destructive) {
+                if let action = pendingPowerAction {
+                    pendingPowerAction = nil
+                    Task {
+                        let result: (Bool, String)
+                        switch action {
+                        case .reboot: result = await adb.rebootBox()
+                        case .recovery: result = await adb.rebootRecovery()
+                        case .screenPower: result = await adb.toggleScreenPower()
+                        }
+                        showNotice(result.0 ? "Đã gửi lệnh nguồn" : "Thất bại", result.1, style: result.0 ? .success : .error)
+                    }
+                }
+            }
+        } message: {
+            Text(pendingPowerAction?.detail ?? "")
+        }
+        .alert("Cảnh báo trùng địa chỉ MAC", isPresented: Binding(
+            get: { pendingDuplicateInstall != nil },
+            set: { if !$0 { pendingDuplicateInstall = nil } }
+        )) {
+            Button("Hủy", role: .cancel) { pendingDuplicateInstall = nil }
+            Button("Vẫn lưu bản ghi") {
+                if let item = pendingDuplicateInstall {
+                    pendingDuplicateInstall = nil
+                    commitInstallation(item)
+                }
+            }
+        } message: {
+            let mac = pendingDuplicateInstall?.macAddress ?? ""
+            let dupCount = store.findDuplicateInstallations(for: mac).count
+            Text("MAC \(mac) đã xuất hiện trong \(dupCount) bản ghi trước đó. Bạn có chắc vẫn muốn lưu mới không?")
+        }
         .alert("Xác nhận gỡ ứng dụng", isPresented: Binding(
             get: { pendingUninstallPkg != nil },
             set: { if !$0 { pendingUninstallPkg = nil } }
@@ -503,8 +575,9 @@ struct ContentView: View {
         } message: {
             let target = pendingLauncher?.component ?? ""
             let targetPkg = pendingLauncher?.packageName ?? ""
+            let cur = adb.currentLauncher.isEmpty ? "(sẽ tự dò trước khi tắt)" : adb.currentLauncher
             let cmds = (disableDefaultLaunchersOnSwitch ? ADBService.defaultLauncherPackages.filter { $0 != targetPkg }.map { "adb shell pm disable-user --user 0 \($0)" } : []) + ["adb shell cmd package set-home-activity \(target)"]
-            Text(cmds.joined(separator: "\n"))
+            Text("Launcher đang chạy: \(cur)\n\n" + cmds.joined(separator: "\n"))
         }
         .fileImporter(
             isPresented: $showImporter,
@@ -528,29 +601,41 @@ struct ContentView: View {
         }
         .fileImporter(
             isPresented: $showAPKImporter,
-            allowedContentTypes: [UTType(filenameExtension: "apk") ?? .data],
+            allowedContentTypes: [.data, .item],
             allowsMultipleSelection: true
         ) { result in
             switch result {
             case .success(let urls):
                 guard !urls.isEmpty else { return }
-                var items: [(name: String, data: Data)] = []
-                var readErrors: [String] = []
-                for url in urls {
-                    let didStart = url.startAccessingSecurityScopedResource()
-                    defer { if didStart { url.stopAccessingSecurityScopedResource() } }
-                    do {
-                        let data = try Data(contentsOf: url)
-                        items.append((name: url.lastPathComponent, data: data))
-                    } catch {
-                        readErrors.append("\(url.lastPathComponent): \(error.localizedDescription)")
-                    }
-                }
-                guard !items.isEmpty else {
-                    showNotice("Không đọc được file APK", readErrors.joined(separator: "\n"), style: .error)
-                    return
-                }
+                showToast("Đang đọc \(urls.count) file APK đã chọn…", style: .info)
                 Task {
+                    let loaded = await Task.detached(priority: .userInitiated) { () -> ([(name: String, data: Data)], [String]) in
+                        var items: [(name: String, data: Data)] = []
+                        var readErrors: [String] = []
+                        for url in urls {
+                            let name = url.lastPathComponent
+                            guard url.pathExtension.lowercased() == "apk" else {
+                                readErrors.append("\(name): Không phải tệp .apk")
+                                continue
+                            }
+                            let didStart = url.startAccessingSecurityScopedResource()
+                            defer { if didStart { url.stopAccessingSecurityScopedResource() } }
+                            do {
+                                let data = try Data(contentsOf: url, options: .mappedIfSafe)
+                                items.append((name: name, data: data))
+                            } catch {
+                                readErrors.append("\(name): \(error.localizedDescription)")
+                            }
+                        }
+                        return (items, readErrors)
+                    }.value
+
+                    let items = loaded.0
+                    let readErrors = loaded.1
+                    guard !items.isEmpty else {
+                        showNotice("Không đọc được file APK", readErrors.joined(separator: "\n"), style: .error)
+                        return
+                    }
                     let (okCount, failCount, summary) = await adb.installMultipleAPKs(items: items)
                     let title = failCount == 0 ? "Cài APK thành công (\(okCount)/\(items.count))" : "Kết quả cài APK (\(okCount)/\(items.count))"
                     let finalMsg = readErrors.isEmpty ? summary : summary + "\n\nLỗi đọc file:\n" + readErrors.joined(separator: "\n")
@@ -651,8 +736,21 @@ struct ContentView: View {
         }
     }
 
+    private func exportCombinedExcelXLSX() {
+        let data = store.exportCombinedWorkbookXLSXData(range: exportRange, customStart: exportCustomStart, customEnd: exportCustomEnd)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("ADB-BOX-TongHop-3Sheet-\(Self.fileDateStamp()).xlsx")
+        do {
+            try data.write(to: url, options: .atomic)
+            shareItem = ShareFileItem(url: url)
+            adb.log(.info, "Đã xuất file Excel gộp 3 sheet: \(url.lastPathComponent)")
+            showToast("Đã xuất Excel gộp 3 sheet (.xlsx)")
+        } catch {
+            showNotice("Lỗi xuất Excel gộp", error.localizedDescription, style: .error)
+        }
+    }
+
     private func exportExcelCSV() {
-        let data = store.exportExcelXLSXData(range: exportRange)
+        let data = store.exportExcelXLSXData(range: exportRange, customStart: exportCustomStart, customEnd: exportCustomEnd)
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("ADB-BOX-BaoCao-\(Self.fileDateStamp()).xlsx")
         do {
             try data.write(to: url, options: .atomic)
@@ -749,16 +847,24 @@ struct ContentView: View {
     private var headerBar: some View {
         HStack(spacing: 10) {
             ZStack {
-                Circle()
-                    .fill(FBTheme.blue)
-                    .frame(width: 36, height: 36)
-                Image(systemName: "tv.and.mediabox.fill")
-                    .font(.system(size: 16, weight: .bold))
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [Color(red: 0.094, green: 0.467, blue: 0.949), Color(red: 0.051, green: 0.373, blue: 0.820)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .frame(width: 38, height: 38)
+                    .shadow(color: FBTheme.blue.opacity(0.28), radius: 5, x: 0, y: 2)
+                Text("DTS")
+                    .font(.system(size: 12.5, weight: .heavy, design: .rounded))
                     .foregroundColor(.white)
+                    .tracking(-0.3)
             }
 
             VStack(alignment: .leading, spacing: 1) {
-                Text("ADB BOX")
+                Text("DTS ADB")
                     .font(.system(size: 19, weight: .bold))
                     .foregroundColor(FBTheme.blue)
                 HStack(spacing: 5) {
@@ -798,9 +904,9 @@ struct ContentView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .background(FBTheme.card)
+        .background(.ultraThinMaterial)
         .overlay(alignment: .bottom) {
-            Rectangle().fill(FBTheme.border).frame(height: 1)
+            Rectangle().fill(FBTheme.border).frame(height: 0.8)
         }
     }
 
@@ -825,20 +931,25 @@ struct ContentView: View {
                             .font(.system(size: 9, weight: active ? .bold : .semibold))
                             .lineLimit(1)
                     }
-                    .foregroundColor(active ? FBTheme.blue : FBTheme.textSecondary)
+                    .foregroundColor(active ? .white : FBTheme.textSecondary)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 8)
-                    .background(active ? FBTheme.blueSoft : Color.clear)
+                    .background(
+                        active
+                        ? AnyShapeStyle(LinearGradient(colors: [FBTheme.blue, Color(red: 0.051, green: 0.373, blue: 0.820)], startPoint: .topLeading, endPoint: .bottomTrailing))
+                        : AnyShapeStyle(Color.clear)
+                    )
                     .clipShape(Capsule())
+                    .shadow(color: active ? FBTheme.blue.opacity(0.32) : .clear, radius: 6, x: 0, y: 2)
                 }
             }
         }
         .padding(.horizontal, 8)
         .padding(.top, 6)
         .padding(.bottom, 14)
-        .background(FBTheme.card)
+        .background(.ultraThinMaterial)
         .overlay(alignment: .top) {
-            Rectangle().fill(FBTheme.border).frame(height: 1)
+            Rectangle().fill(FBTheme.border).frame(height: 0.8)
         }
     }
 
@@ -1474,6 +1585,55 @@ struct ContentView: View {
         }
         .fbCardStyle()
 
+        // Nguồn & Khởi động Box (Mục 3)
+        VStack(alignment: .leading, spacing: 10) {
+            Label("Nguồn & Khởi động Box", systemImage: "power.circle.fill")
+                .font(.system(size: 15, weight: .bold))
+                .foregroundColor(FBTheme.textPrimary)
+
+            HStack(spacing: 8) {
+                Button { pendingPowerAction = .reboot } label: {
+                    VStack(spacing: 4) {
+                        Image(systemName: "arrow.clockwise.circle.fill").font(.system(size: 18))
+                        Text("Reboot").font(.system(size: 11.5, weight: .bold))
+                    }
+                    .foregroundColor(FBTheme.blue)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                    .background(FBTheme.blueSoft)
+                    .clipShape(RoundedRectangle(cornerRadius: 9))
+                }
+                .disabled(!isConnected)
+
+                Button { pendingPowerAction = .recovery } label: {
+                    VStack(spacing: 4) {
+                        Image(systemName: "wrench.adjustable.fill").font(.system(size: 18))
+                        Text("Recovery").font(.system(size: 11.5, weight: .bold))
+                    }
+                    .foregroundColor(FBTheme.amber)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                    .background(FBTheme.amber.opacity(0.14))
+                    .clipShape(RoundedRectangle(cornerRadius: 9))
+                }
+                .disabled(!isConnected)
+
+                Button { pendingPowerAction = .screenPower } label: {
+                    VStack(spacing: 4) {
+                        Image(systemName: "moon.zzz.fill").font(.system(size: 18))
+                        Text("Tắt/Bật màn").font(.system(size: 11.5, weight: .bold))
+                    }
+                    .foregroundColor(FBTheme.red)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                    .background(FBTheme.red.opacity(0.12))
+                    .clipShape(RoundedRectangle(cornerRadius: 9))
+                }
+                .disabled(!isConnected)
+            }
+        }
+        .fbCardStyle()
+
         // Đồng bộ thời gian & múi giờ
         VStack(alignment: .leading, spacing: 10) {
             Label("Đồng bộ thời gian & múi giờ", systemImage: "clock.badge.checkmark.fill")
@@ -1643,6 +1803,118 @@ struct ContentView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 8))
             }
             .disabled(!isConnected)
+        }
+        .fbCardStyle()
+
+        // CleanYourTV (tùy biến cho Android TV Box)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("CleanYourTV (Android Box)", systemImage: "sparkles.tv.fill")
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundColor(FBTheme.textPrimary)
+                Spacer()
+                Button {
+                    Task {
+                        let (ok, msg) = await adb.scanCleanYourTV()
+                        showToast(msg, style: ok ? .success : .error)
+                    }
+                } label: {
+                    Text(adb.isScanningCleanTV ? "Đang quét…" : "Quét rác / QC")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(isConnected ? FBTheme.blue : FBTheme.textSecondary.opacity(0.4))
+                        .clipShape(Capsule())
+                }
+                .disabled(!isConnected || adb.isScanningCleanTV)
+            }
+
+            Text("Tùy biến từ Gathin23/cleanyourtv để chạy an toàn trên Android TV Box: tắt gói rác/quảng cáo/telemetry bằng pm disable-user (không root, không xoá hệ thống, khôi phục 1 chạm). Để thay giao diện Apple TV-style, cài file .apk launcher rồi chọn ở mục Đổi Launcher phía trên.")
+                .font(.system(size: 11.5))
+                .foregroundColor(FBTheme.textSecondary)
+
+            if !adb.cleanTVItems.isEmpty {
+                HStack(spacing: 8) {
+                    Button("Chọn tất cả") { adb.setAllCleanTVSelected(true) }
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(FBTheme.blue)
+                    Button("Bỏ chọn") { adb.setAllCleanTVSelected(false) }
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(FBTheme.textSecondary)
+                    Spacer()
+                    Text("Đã chọn \(adb.cleanTVItems.filter(\.isSelected).count)/\(adb.cleanTVItems.count)")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(FBTheme.textSecondary)
+                }
+
+                ForEach(adb.cleanTVItems) { item in
+                    Button {
+                        adb.toggleCleanTVItem(item.packageName)
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: item.isSelected ? "checkmark.square.fill" : "square")
+                                .font(.system(size: 16))
+                                .foregroundColor(item.isSelected ? FBTheme.blue : FBTheme.textSecondary)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(item.packageName)
+                                    .font(.system(size: 12, weight: .bold, design: .monospaced))
+                                    .foregroundColor(FBTheme.textPrimary)
+                                    .lineLimit(1)
+                                Text(item.reason)
+                                    .font(.system(size: 11))
+                                    .foregroundColor(FBTheme.textSecondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                        }
+                        .padding(8)
+                        .background(FBTheme.inputBg.opacity(0.75))
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                    }
+                }
+
+                Button {
+                    Task {
+                        let (ok, msg) = await adb.applyCleanYourTV()
+                        showNotice(ok ? "CleanYourTV hoàn tất" : "CleanYourTV thất bại", msg, style: ok ? .success : .error)
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        if adb.isRunningCleanTV {
+                            ProgressView().tint(.white).scaleEffect(0.8)
+                        } else {
+                            Image(systemName: "wand.and.stars")
+                        }
+                        Text(adb.isRunningCleanTV ? "Đang dọn dẹp…" : "Tắt các gói đã chọn (CleanYourTV)")
+                    }
+                    .font(.system(size: 13.5, weight: .bold))
+                    .foregroundColor(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                    .background(isConnected ? FBTheme.green : FBTheme.textSecondary.opacity(0.4))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+                .disabled(!isConnected || adb.isRunningCleanTV)
+            }
+
+            if !adb.lastDisabledCleanTVPackages.isEmpty {
+                Button {
+                    Task {
+                        let (ok, msg) = await adb.restoreCleanYourTV()
+                        showNotice(ok ? "Đã khôi phục CleanYourTV" : "Khôi phục thất bại", msg, style: ok ? .success : .error)
+                    }
+                } label: {
+                    Text("Khôi phục CleanYourTV (\(adb.lastDisabledCleanTVPackages.count) gói đã tắt)")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(FBTheme.amber)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .background(FBTheme.amber.opacity(0.12))
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+                .disabled(!isConnected || adb.isRunningCleanTV)
+            }
         }
         .fbCardStyle()
     }
@@ -1986,22 +2258,36 @@ struct ContentView: View {
                 .font(.system(size: 15, weight: .bold))
                 .foregroundColor(FBTheme.textPrimary)
 
-            HStack(spacing: 6) {
-                ForEach(ExportDateRange.allCases) { r in
-                    let active = exportRange == r
-                    Button { exportRange = r } label: {
-                        Text(r.rawValue)
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundColor(active ? .white : FBTheme.textSecondary)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(active ? FBTheme.green : FBTheme.inputBg)
-                            .clipShape(Capsule())
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(ExportDateRange.allCases) { r in
+                        let active = exportRange == r
+                        Button { exportRange = r } label: {
+                            Text(r.rawValue)
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(active ? .white : FBTheme.textSecondary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(active ? FBTheme.green : FBTheme.inputBg)
+                                .clipShape(Capsule())
+                        }
                     }
                 }
             }
 
-            let count = store.boxes(in: exportRange).count
+            if exportRange == .custom {
+                VStack(spacing: 6) {
+                    DatePicker("Từ ngày", selection: $exportCustomStart, displayedComponents: .date)
+                        .font(.system(size: 12.5, weight: .medium))
+                    DatePicker("Đến ngày", selection: $exportCustomEnd, in: exportCustomStart..., displayedComponents: .date)
+                        .font(.system(size: 12.5, weight: .medium))
+                }
+                .padding(9)
+                .background(FBTheme.inputBg)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+
+            let count = store.boxes(in: exportRange, customStart: exportCustomStart, customEnd: exportCustomEnd).count
             Text("Sẽ xuất \(count) Box (gồm Tên, IP, Địa chỉ MAC, Trạng thái, Ghi chú, Thời gian, Địa chỉ, Tọa độ, Link Google Maps).")
                 .font(.system(size: 12))
                 .foregroundColor(FBTheme.textSecondary)
@@ -2020,6 +2306,23 @@ struct ContentView: View {
             }
             .disabled(count == 0)
             .opacity(count == 0 ? 0.55 : 1)
+
+            Button { exportCombinedExcelXLSX() } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "square.stack.3d.up.fill")
+                    Text("Xuất gộp 1 file Excel (3 Sheet: ADB + Lắp đặt + Thống kê)")
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                }
+                .font(.system(size: 12.5, weight: .bold))
+                .foregroundColor(.white)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 10)
+                .background(FBTheme.blue)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+            .disabled(store.boxes.isEmpty && store.installations.isEmpty)
+            .opacity((store.boxes.isEmpty && store.installations.isEmpty) ? 0.55 : 1)
         }
         .fbCardStyle()
 
@@ -2274,9 +2577,15 @@ struct ContentView: View {
         }
     }
 
-    private func autoFillInstallAddress() {
+    private func autoFillInstallAddress(silent: Bool = false) {
+        if silent && didManuallyEditInstallAddress && !installAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return
+        }
         Task {
             if let loc = await locationService.requestCurrentLocation() {
+                if silent && didManuallyEditInstallAddress && !installAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return
+                }
                 installLat = loc.latitude
                 installLon = loc.longitude
                 if let addr = loc.address, !addr.isEmpty {
@@ -2284,46 +2593,66 @@ struct ContentView: View {
                 } else {
                     installAddress = String(format: "%.5f, %.5f", loc.latitude, loc.longitude)
                 }
-            } else {
+                if !silent {
+                    didManuallyEditInstallAddress = false
+                    showToast("Đã cập nhật địa chỉ theo GPS mới nhất")
+                }
+            } else if !silent {
                 showNotice("Chưa lấy được GPS", "Hãy bật định vị hoặc nhập địa chỉ thủ công.")
             }
         }
     }
 
+    private func commitInstallation(_ item: BoxInstallation) {
+        store.addInstallation(item)
+        installRoom = ""
+        installMAC = ""
+        installOldMAC = ""
+        installEmail = ""
+        installNote = ""
+        showNotice("Đã lưu \(item.actionType.rawValue)", "MAC \(item.macAddress) (\(item.service.rawValue)) đã lưu vào máy.", style: .success)
+    }
+
     private func saveNewInstallation() {
         let addr = installAddress.trimmingCharacters(in: .whitespacesAndNewlines)
         let mac = installMAC.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let oldMac = installOldMAC.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         guard !addr.isEmpty else {
-            showNotice("Thiếu địa chỉ", "Hãy nhập địa chỉ hoặc bấm Lấy GPS tự động.")
+            showNotice("Thiếu địa chỉ", "Hãy nhập địa chỉ hoặc bấm Lấy lại GPS.", style: .error)
             return
         }
         guard !mac.isEmpty else {
-            showNotice("Thiếu địa chỉ MAC", "Hãy nhập địa chỉ MAC hoặc chụp/chọn ảnh để tự động quét.")
+            showNotice("Thiếu địa chỉ MAC", "Hãy nhập địa chỉ MAC hoặc chụp/chọn ảnh để tự động quét.", style: .error)
+            return
+        }
+        if installActionType == .replaceFaulty && oldMac.isEmpty {
+            showNotice("Thiếu MAC cũ (lỗi)", "Khi thay thế box lỗi, hãy nhập cả địa chỉ MAC cũ bị lỗi.", style: .error)
             return
         }
 
         let item = BoxInstallation(
+            actionType: installActionType,
             address: addr,
             macAddress: mac,
+            oldMacAddress: installActionType == .replaceFaulty ? oldMac : nil,
             service: installService,
+            previousService: installActionType == .switchService ? installPreviousService : nil,
             room: installRoom,
             email: installEmail,
             note: installNote,
             latitude: installLat ?? locationService.lastLatitude,
             longitude: installLon ?? locationService.lastLongitude
         )
-        store.addInstallation(item)
 
-        // Reset nhanh nhưng giữ địa chỉ để dễ nhập nhiều phòng/box liên tiếp cùng 1 địa chỉ
-        installRoom = ""
-        installMAC = ""
-        installEmail = ""
-        installNote = ""
-        showNotice("Đã lưu lắp đặt", "MAC \(mac) (\(installService.rawValue)) đã lưu vào máy.")
+        if installActionType == .newInstall && !store.findDuplicateInstallations(for: mac).isEmpty {
+            pendingDuplicateInstall = item
+            return
+        }
+        commitInstallation(item)
     }
 
     private func exportInstallationsExcelCSV() {
-        let data = store.exportInstallationsExcelXLSXData(range: installExportRange)
+        let data = store.exportInstallationsExcelXLSXData(range: installExportRange, customStart: installCustomStart, customEnd: installCustomEnd)
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("ADB-BOX-LapDat-\(Self.fileDateStamp()).xlsx")
         do {
             try data.write(to: url, options: .atomic)
@@ -2377,6 +2706,29 @@ struct ContentView: View {
                 .font(.system(size: 15, weight: .bold))
                 .foregroundColor(FBTheme.textPrimary)
 
+            // Loại tác vụ: Lắp đặt mới / Thu hồi box / Thay thế box lỗi / Chuyển đổi dịch vụ
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Loại tác vụ")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(FBTheme.textSecondary)
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
+                    ForEach(InstallationActionType.allCases) { act in
+                        let active = installActionType == act
+                        Button {
+                            installActionType = act
+                        } label: {
+                            Text(act.rawValue)
+                                .font(.system(size: 11.5, weight: .bold))
+                                .foregroundColor(active ? .white : FBTheme.textPrimary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                                .background(active ? FBTheme.blue : FBTheme.inputBg)
+                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                        }
+                    }
+                }
+            }
+
             // Địa chỉ (tự lấy GPS hoặc nhập tay)
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
@@ -2385,19 +2737,24 @@ struct ContentView: View {
                         .foregroundColor(FBTheme.textSecondary)
                     Spacer()
                     Button {
-                        autoFillInstallAddress()
+                        autoFillInstallAddress(silent: false)
                     } label: {
-                        Label("Tự lấy GPS", systemImage: "location.fill")
+                        Label("Lấy lại GPS", systemImage: "location.fill")
                             .font(.system(size: 11, weight: .bold))
                             .foregroundColor(FBTheme.blue)
                     }
                 }
-                TextField("Nhập tay hoặc bấm Tự lấy GPS", text: $installAddress)
+                TextField("Đang tự lấy GPS… (nhập tay để sửa)", text: $installAddress)
                     .font(.system(size: 13))
                     .padding(.horizontal, 10)
                     .padding(.vertical, 9)
                     .background(FBTheme.inputBg)
                     .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .onChange(of: installAddress) { newVal in
+                        if newVal != locationService.lastAddress && !newVal.isEmpty {
+                            didManuallyEditInstallAddress = true
+                        }
+                    }
             }
 
             // Phòng (có thể nhập hoặc để trống)
@@ -2448,6 +2805,61 @@ struct ContentView: View {
                 .padding(.vertical, 9)
                 .background(FBTheme.inputBg)
                 .clipShape(RoundedRectangle(cornerRadius: 8))
+
+                let dups = store.findDuplicateInstallations(for: installMAC)
+                if !dups.isEmpty {
+                    let first = dups[0]
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundColor(FBTheme.amber)
+                            .font(.system(size: 13))
+                        Text("Cảnh báo trùng MAC: đã ghi nhận \(dups.count) lần (gần nhất: \(first.actionType.rawValue) · \(first.service.rawValue) · \(first.address)).")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundColor(FBTheme.textPrimary)
+                    }
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(FBTheme.amber.opacity(0.14))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+            }
+
+            if installActionType == .replaceFaulty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Địa chỉ MAC cũ (box lỗi)")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(FBTheme.red)
+                    TextField("Nhập MAC box lỗi cần thay thế", text: $installOldMAC)
+                        .font(.system(size: 13, design: .monospaced))
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.characters)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 9)
+                        .background(FBTheme.inputBg)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+            }
+
+            if installActionType == .switchService {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Dịch vụ cũ (trước khi chuyển)")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(FBTheme.amber)
+                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
+                        ForEach(BoxServiceType.allCases) { svc in
+                            let active = installPreviousService == svc
+                            Button { installPreviousService = svc } label: {
+                                Text(svc.rawValue)
+                                    .font(.system(size: 11, weight: .bold))
+                                    .foregroundColor(active ? .white : FBTheme.textPrimary)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 7)
+                                    .background(active ? FBTheme.amber : FBTheme.inputBg)
+                                    .clipShape(RoundedRectangle(cornerRadius: 7))
+                            }
+                        }
+                    }
+                }
             }
 
             // Dịch vụ chạy (4 lựa chọn bắt buộc)
@@ -2513,7 +2925,16 @@ struct ContentView: View {
             }
         }
         .fbCardStyle()
-
+        .onAppear {
+            if installAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if let cached = locationService.lastAddress, !cached.isEmpty {
+                    installAddress = cached
+                    installLat = locationService.lastLatitude
+                    installLon = locationService.lastLongitude
+                }
+            }
+            autoFillInstallAddress(silent: true)
+        }
     }
 
     @ViewBuilder
@@ -2524,22 +2945,36 @@ struct ContentView: View {
                 .font(.system(size: 14, weight: .bold))
                 .foregroundColor(FBTheme.textPrimary)
 
-            HStack(spacing: 6) {
-                ForEach(ExportDateRange.allCases) { r in
-                    let active = installExportRange == r
-                    Button { installExportRange = r } label: {
-                        Text(r.rawValue)
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundColor(active ? .white : FBTheme.textSecondary)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(active ? FBTheme.green : FBTheme.inputBg)
-                            .clipShape(Capsule())
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(ExportDateRange.allCases) { r in
+                        let active = installExportRange == r
+                        Button { installExportRange = r } label: {
+                            Text(r.rawValue)
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(active ? .white : FBTheme.textSecondary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(active ? FBTheme.green : FBTheme.inputBg)
+                                .clipShape(Capsule())
+                        }
                     }
                 }
             }
 
-            let count = store.installations(in: installExportRange).count
+            if installExportRange == .custom {
+                VStack(spacing: 6) {
+                    DatePicker("Từ ngày", selection: $installCustomStart, displayedComponents: .date)
+                        .font(.system(size: 12.5, weight: .medium))
+                    DatePicker("Đến ngày", selection: $installCustomEnd, in: installCustomStart..., displayedComponents: .date)
+                        .font(.system(size: 12.5, weight: .medium))
+                }
+                .padding(9)
+                .background(FBTheme.inputBg)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+
+            let count = store.installations(in: installExportRange, customStart: installCustomStart, customEnd: installCustomEnd).count
             Button {
                 exportInstallationsExcelCSV()
             } label: {
@@ -2594,18 +3029,35 @@ struct ContentView: View {
 
                 ForEach(filteredInstallations) { item in
                     VStack(alignment: .leading, spacing: 4) {
-                        HStack {
+                        HStack(spacing: 6) {
                             Text(item.macAddress)
                                 .font(.system(size: 13, weight: .bold, design: .monospaced))
                                 .foregroundColor(FBTheme.textPrimary)
                             Spacer()
+                            let badgeColor: Color = item.actionType == .newInstall ? FBTheme.green : (item.actionType == .retrieve ? FBTheme.red : FBTheme.amber)
+                            Text(item.actionType.rawValue)
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundColor(badgeColor)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(badgeColor.opacity(0.14))
+                                .clipShape(Capsule())
                             Text(item.service.rawValue)
-                                .font(.system(size: 10, weight: .bold))
+                                .font(.system(size: 9.5, weight: .bold))
                                 .foregroundColor(FBTheme.blue)
-                                .padding(.horizontal, 8)
+                                .padding(.horizontal, 7)
                                 .padding(.vertical, 3)
                                 .background(FBTheme.blueSoft)
                                 .clipShape(Capsule())
+                        }
+                        if item.actionType == .replaceFaulty, let old = item.oldMacAddress, !old.isEmpty {
+                            Text("Thay từ MAC lỗi: \(old)")
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .foregroundColor(FBTheme.red)
+                        } else if item.actionType == .switchService, let prev = item.previousService {
+                            Text("Chuyển từ: \(prev.rawValue) → \(item.service.rawValue)")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(FBTheme.amber)
                         }
                         Text(item.address)
                             .font(.system(size: 12))
@@ -2658,7 +3110,7 @@ struct ContentView: View {
                     .foregroundColor(.white)
             }
 
-            Text("ADB BOX")
+            Text("DTS ADB")
                 .font(.system(size: 22, weight: .bold))
                 .foregroundColor(FBTheme.blue)
 
@@ -2701,7 +3153,7 @@ struct ContentView: View {
                 .font(.system(size: 15, weight: .bold))
                 .foregroundColor(FBTheme.textPrimary)
 
-            Text("ADB BOX là công cụ kỹ thuật trên iPhone giúp quét mạng LAN, kết nối ADB TCP/IP trực tiếp tới Android Box, gửi lệnh nhanh, cài APK, quản lý ứng dụng cài đặt/hệ thống, theo dõi lịch sử lắp đặt và xuất báo cáo Excel tiện lợi.")
+            Text("DTS ADB là công cụ kỹ thuật trên iPhone giúp quét mạng LAN, kết nối ADB TCP/IP trực tiếp tới Android Box, gửi lệnh nhanh, cài APK, quản lý ứng dụng cài đặt/hệ thống, theo dõi lịch sử lắp đặt và xuất báo cáo Excel tiện lợi.")
                 .font(.system(size: 13))
                 .foregroundColor(FBTheme.textPrimary)
                 .lineSpacing(3)
@@ -2729,7 +3181,7 @@ struct ContentView: View {
             Text("Bản quyền thuộc về DTS@2026.")
                 .font(.system(size: 14, weight: .bold))
                 .foregroundColor(FBTheme.textPrimary)
-            Text("Mọi quyền đối với giao diện, mã nguồn tùy biến, quy trình nghiệp vụ ADB BOX và báo cáo được bảo lưu bởi DTS@2026.")
+            Text("Mọi quyền đối với giao diện, mã nguồn tùy biến, quy trình nghiệp vụ DTS ADB và báo cáo được bảo lưu bởi DTS@2026.")
                 .font(.system(size: 12))
                 .foregroundColor(FBTheme.textSecondary)
                 .lineSpacing(2)
@@ -2790,10 +3242,18 @@ private extension View {
             .padding(13)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(FBTheme.card)
-            .clipShape(RoundedRectangle(cornerRadius: 12))
+            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 12)
-                    .stroke(FBTheme.border, lineWidth: 1)
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .stroke(
+                        LinearGradient(
+                            colors: [FBTheme.border, FBTheme.border.opacity(0.35)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 1
+                    )
             )
+            .shadow(color: Color.black.opacity(0.06), radius: 6, x: 0, y: 2)
     }
 }

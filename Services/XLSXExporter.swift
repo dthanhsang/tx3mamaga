@@ -16,6 +16,13 @@ enum XLSXExporter {
         }
     }
 
+    struct SheetSpec {
+        let name: String
+        let headers: [String]
+        let rows: [[Cell]]
+        let columnWidths: [Double]
+    }
+
     // Style indices:
     // 0 = default body
     // 1 = header (white bold on #1877F2)
@@ -24,21 +31,27 @@ enum XLSXExporter {
     // 4 = service badge (blue bold on #E7F3FF)
 
     static func buildWorkbook(sheetName: String, headers: [String], rows: [[Cell]], columnWidths: [Double]) -> Data {
-        let cleanSheet = xmlEscape(String(sheetName.prefix(31)))
-        let lastCol = columnLetter(max(1, headers.count))
-        let lastRow = max(1, rows.count + 1)
+        buildMultiSheetWorkbook(sheets: [
+            SheetSpec(name: sheetName, headers: headers, rows: rows, columnWidths: columnWidths)
+        ])
+    }
 
+    static func buildMultiSheetWorkbook(sheets: [SheetSpec]) -> Data {
+        let safeSheets = sheets.isEmpty ? [SheetSpec(name: "Sheet1", headers: ["Trống"], rows: [], columnWidths: [20])] : sheets
         var files: [(path: String, data: Data)] = []
 
         // 1. [Content_Types].xml
+        var overrides = ""
+        for i in 1...safeSheets.count {
+            overrides += "  <Override PartName=\"/xl/worksheets/sheet\(i).xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>\n"
+        }
         files.append(("[Content_Types].xml", Data("""
         <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
         <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
           <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
           <Default Extension="xml" ContentType="application/xml"/>
           <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
-          <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
-          <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+        \(overrides)  <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
         </Types>
         """.utf8)))
 
@@ -51,12 +64,22 @@ enum XLSXExporter {
         """.utf8)))
 
         // 3. xl/workbook.xml
+        var sheetsXML = ""
+        var relsXML = ""
+        for (idx, sheet) in safeSheets.enumerated() {
+            let num = idx + 1
+            let cleanSheet = xmlEscape(String(sheet.name.prefix(31)))
+            sheetsXML += "    <sheet name=\"\(cleanSheet)\" sheetId=\"\(num)\" r:id=\"rId\(num)\"/>\n"
+            relsXML += "  <Relationship Id=\"rId\(num)\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet\(num).xml\"/>\n"
+        }
+        let stylesRelId = safeSheets.count + 1
+        relsXML += "  <Relationship Id=\"rId\(stylesRelId)\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>\n"
+
         files.append(("xl/workbook.xml", Data("""
         <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
         <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
           <sheets>
-            <sheet name="\(cleanSheet)" sheetId="1" r:id="rId1"/>
-          </sheets>
+        \(sheetsXML)  </sheets>
         </workbook>
         """.utf8)))
 
@@ -64,9 +87,7 @@ enum XLSXExporter {
         files.append(("xl/_rels/workbook.xml.rels", Data("""
         <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
         <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-          <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
-          <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
-        </Relationships>
+        \(relsXML)</Relationships>
         """.utf8)))
 
         // 5. xl/styles.xml
@@ -108,46 +129,50 @@ enum XLSXExporter {
         </styleSheet>
         """.utf8)))
 
-        // 6. xl/worksheets/sheet1.xml
-        var colsXML = "<cols>"
-        for idx in 0..<headers.count {
-            let width = idx < columnWidths.count ? columnWidths[idx] : 18
-            colsXML += "<col min=\"\(idx + 1)\" max=\"\(idx + 1)\" width=\"\(width)\" customWidth=\"1\"/>"
-        }
-        colsXML += "</cols>"
+        // 6. xl/worksheets/sheetN.xml
+        for (sIdx, sheet) in safeSheets.enumerated() {
+            let lastCol = columnLetter(max(1, sheet.headers.count))
+            let lastRow = max(1, sheet.rows.count + 1)
 
-        var sheetDataXML = "<sheetData>"
-        // Header row
-        sheetDataXML += "<row r=\"1\" ht=\"26\" customHeight=\"1\">"
-        for (cIdx, title) in headers.enumerated() {
-            let ref = "\(columnLetter(cIdx + 1))1"
-            sheetDataXML += "<c r=\"\(ref)\" s=\"1\" t=\"inlineStr\"><is><t>\(xmlEscape(title))</t></is></c>"
-        }
-        sheetDataXML += "</row>"
+            var colsXML = "<cols>"
+            for idx in 0..<sheet.headers.count {
+                let width = idx < sheet.columnWidths.count ? sheet.columnWidths[idx] : 18
+                colsXML += "<col min=\"\(idx + 1)\" max=\"\(idx + 1)\" width=\"\(width)\" customWidth=\"1\"/>"
+            }
+            colsXML += "</cols>"
 
-        // Data rows
-        for (rIdx, row) in rows.enumerated() {
-            let excelRow = rIdx + 2
-            sheetDataXML += "<row r=\"\(excelRow)\" ht=\"22\" customHeight=\"1\">"
-            for (cIdx, cell) in row.enumerated() {
-                let ref = "\(columnLetter(cIdx + 1))\(excelRow)"
-                sheetDataXML += "<c r=\"\(ref)\" s=\"\(cell.styleIndex)\" t=\"inlineStr\"><is><t>\(xmlEscape(cell.value))</t></is></c>"
+            var sheetDataXML = "<sheetData>"
+            sheetDataXML += "<row r=\"1\" ht=\"24\" customHeight=\"1\">"
+            for (cIdx, h) in sheet.headers.enumerated() {
+                let ref = "\(columnLetter(cIdx + 1))1"
+                sheetDataXML += "<c r=\"\(ref)\" t=\"inlineStr\" s=\"1\"><is><t>\(xmlEscape(h))</t></is></c>"
             }
             sheetDataXML += "</row>"
+
+            for (rIdx, row) in sheet.rows.enumerated() {
+                let excelRow = rIdx + 2
+                sheetDataXML += "<row r=\"\(excelRow)\" ht=\"20\" customHeight=\"1\">"
+                for (cIdx, cell) in row.enumerated() {
+                    let ref = "\(columnLetter(cIdx + 1))\(excelRow)"
+                    sheetDataXML += "<c r=\"\(ref)\" t=\"inlineStr\" s=\"\(cell.styleIndex)\"><is><t>\(xmlEscape(cell.value))</t></is></c>"
+                }
+                sheetDataXML += "</row>"
+            }
+            sheetDataXML += "</sheetData>"
+
+            let sheetXML = """
+            <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+            <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+              <dimension ref="A1:\(lastCol)\(lastRow)"/>
+              \(colsXML)
+              \(sheetDataXML)
+              <autoFilter ref="A1:\(lastCol)\(lastRow)"/>
+            </worksheet>
+            """
+            files.append(("xl/worksheets/sheet\(sIdx + 1).xml", Data(sheetXML.utf8)))
         }
-        sheetDataXML += "</sheetData>"
 
-        let worksheetXML = """
-        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-        <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
-          \(colsXML)
-          \(sheetDataXML)
-          <autoFilter ref="A1:\(lastCol)\(lastRow)"/>
-        </worksheet>
-        """
-        files.append(("xl/worksheets/sheet1.xml", Data(worksheetXML.utf8)))
-
-        return buildZipStore(files: files)
+        return buildZip(files: files)
     }
 
     private static func columnLetter(_ index: Int) -> String {

@@ -36,7 +36,7 @@ final class LocationService: NSObject, ObservableObject, CLLocationManagerDelega
     func requestCurrentLocation() async -> (latitude: Double, longitude: Double, address: String?)? {
         let status = manager.authorizationStatus
         if status == .denied || status == .restricted {
-            statusMessage = "Chưa cấp quyền vị trí (Cài đặt > ADB BOX > Vị trí)."
+            statusMessage = "Chưa cấp quyền vị trí (Cài đặt > DTS ADB > Vị trí)."
             return nil
         }
         if status == .notDetermined {

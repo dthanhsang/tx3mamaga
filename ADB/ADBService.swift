@@ -18,6 +18,13 @@ struct LauncherOption: Identifiable, Equatable {
     let packageName: String
 }
 
+struct CleanTVItem: Identifiable, Equatable {
+    var id: String { packageName }
+    let packageName: String
+    let reason: String
+    var isSelected: Bool = true
+}
+
 @MainActor
 final class ADBService: ObservableObject {
     @Published private(set) var connectedBox: AndroidBox?
@@ -166,6 +173,10 @@ final class ADBService: ObservableObject {
     @Published private(set) var currentLauncher: String = ""
     @Published private(set) var isLoadingLaunchers = false
     @Published private(set) var isSyncingTime = false
+    @Published var cleanTVItems: [CleanTVItem] = []
+    @Published private(set) var isScanningCleanTV = false
+    @Published private(set) var isRunningCleanTV = false
+    @Published private(set) var lastDisabledCleanTVPackages: [String] = UserDefaults.standard.stringArray(forKey: "adbbox.cleantv.disabled.v1") ?? []
 
     static let defaultLauncherPackages = [
         "com.android.launcher",
@@ -542,44 +553,93 @@ final class ADBService: ObservableObject {
                 activeClient = fresh
             }
 
-            let curOut = (try? await activeClient.executeShell("cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME", timeout: 8)) ?? ""
+            // 1. Lấy launcher hiện tại (hỗ trợ cả Android 7.1 cũ lẫn Android 8+)
+            let curOut = (try? await activeClient.executeShell(
+                "cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null || dumpsys activity activities 2>/dev/null | grep -m1 mResumedActivity",
+                timeout: 8
+            )) ?? ""
             let curComp = curOut.components(separatedBy: .newlines)
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .last(where: { $0.contains("/") && !$0.contains(" ") }) ?? ""
+                .last(where: { $0.contains("/") && !$0.contains(" ") && !$0.contains("=") }) ?? ""
             currentLauncher = curComp
-
-            var rawList = (try? await activeClient.executeShell("pm query-activities --brief -a android.intent.action.MAIN -c android.intent.category.HOME", timeout: 12)) ?? ""
-            if !rawList.contains("/") {
-                rawList = (try? await activeClient.executeShell("cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.HOME", timeout: 12)) ?? ""
-            }
 
             var seen = Set<String>()
             var options: [LauncherOption] = []
-            for line in rawList.components(separatedBy: .newlines) {
-                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard trimmed.contains("/"), !trimmed.contains(" "), !trimmed.hasPrefix("priority="), !trimmed.hasPrefix("name=") else { continue }
-                let pkg = String(trimmed.split(separator: "/").first ?? "")
-                guard !pkg.isEmpty, !seen.contains(trimmed) else { continue }
-                seen.insert(trimmed)
-                options.append(LauncherOption(component: trimmed, packageName: pkg))
+
+            func addOption(_ comp: String) {
+                let clean = comp.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .trimmingCharacters(in: CharacterSet(charactersIn: ":,;()[]"))
+                guard clean.contains("/"),
+                      !clean.contains(" "),
+                      !clean.hasPrefix("priority="),
+                      !clean.hasPrefix("name="),
+                      !clean.hasPrefix("/"),
+                      !clean.hasPrefix("android/"),
+                      !seen.contains(clean) else { return }
+                let pkg = String(clean.split(separator: "/").first ?? "")
+                guard pkg.contains("."), !pkg.isEmpty else { return }
+                seen.insert(clean)
+                options.append(LauncherOption(component: clean, packageName: pkg))
             }
 
-            // Bổ sung gợi ý các launcher phổ biến nếu chưa nằm trong danh sách
-            let fallbackHints = ["com.stv.hotel/.MainActivity"]
-            for hint in fallbackHints where !seen.contains(hint) {
-                let pkg = String(hint.split(separator: "/").first ?? "")
-                let check = (try? await activeClient.executeShell("pm path \(pkg)", timeout: 5)) ?? ""
-                if check.contains("package:") {
-                    seen.insert(hint)
-                    options.append(LauncherOption(component: hint, packageName: pkg))
+            // Chiến lược 1: pm query-activities (Android 8+)
+            let q1 = (try? await activeClient.executeShell("pm query-activities --brief -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null", timeout: 10)) ?? ""
+            for line in q1.components(separatedBy: .newlines) { addOption(line) }
+
+            // Chiến lược 2: cmd package query-activities
+            if options.isEmpty {
+                let q2 = (try? await activeClient.executeShell("cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null", timeout: 10)) ?? ""
+                for line in q2.components(separatedBy: .newlines) { addOption(line) }
+            }
+
+            // Chiến lược 3: Quét trực tiếp dumpsys package tìm mọi activity có CATEGORY_HOME (chạy tốt trên Android 7.1 TX3mini!)
+            let dumpOut = (try? await activeClient.executeShell(
+                "dumpsys package resolvers 2>/dev/null | grep -B 6 -A 2 'android.intent.category.HOME' | grep -oE '[a-zA-Z0-9_.]+/[a-zA-Z0-9_.$]+' | sort -u",
+                timeout: 12
+            )) ?? ""
+            for line in dumpOut.components(separatedBy: .newlines) { addOption(line) }
+
+            // Chiến lược 4: Nếu vẫn ít kết quả, quét toàn bộ package có tên chứa launcher/home/hotel/oranth/leanback
+            let pkgOut = (try? await activeClient.executeShell("pm list packages 2>/dev/null", timeout: 10)) ?? ""
+            let allPkgs = pkgOut.components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { $0.hasPrefix("package:") }
+                .map { String($0.dropFirst(8)).trimmingCharacters(in: .whitespaces) }
+
+            let candidateKeywords = ["launcher", "tvhome", "leanback", "oranth", "stv.hotel", "home", "cleanyourtv", "fancylauncher", "atv"]
+            let candidates = allPkgs.filter { pkg in
+                let lower = pkg.lowercased()
+                return Self.defaultLauncherPackages.contains(pkg) || candidateKeywords.contains(where: { lower.contains($0) })
+            }
+            for pkg in candidates where !options.contains(where: { $0.packageName == pkg }) {
+                let resolved = (try? await activeClient.executeShell(
+                    "cmd package resolve-activity --brief \(pkg) 2>/dev/null | tail -n 1",
+                    timeout: 5
+                )) ?? ""
+                let comp = resolved.trimmingCharacters(in: .whitespacesAndNewlines)
+                if comp.contains("/") && comp.hasPrefix(pkg) {
+                    addOption(comp)
+                } else {
+                    let actDump = (try? await activeClient.executeShell(
+                        "dumpsys package \(pkg) 2>/dev/null | grep -m 1 -oE '\(pkg)/[a-zA-Z0-9_.$]+'",
+                        timeout: 5
+                    )) ?? ""
+                    let firstAct = actDump.components(separatedBy: .newlines).first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    if firstAct.contains("/") {
+                        addOption(firstAct)
+                    } else if pkg == "com.stv.hotel" {
+                        addOption("com.stv.hotel/.MainActivity")
+                    }
                 }
             }
 
             options.sort { $0.component < $1.component }
             launcherOptions = options
-            let msg = "Tìm thấy \(options.count) ứng dụng có Launcher."
+            let msg = options.isEmpty
+                ? "Không tìm thấy ứng dụng Launcher nào. Hãy thử Làm mới lại."
+                : "Tìm thấy \(options.count) ứng dụng có Launcher."
             log(.info, msg)
-            return (true, msg)
+            return (!options.isEmpty, msg)
         } catch {
             let msg = "Lỗi quét Launcher: \(error.localizedDescription)"
             log(.error, msg)
@@ -587,18 +647,27 @@ final class ADBService: ObservableObject {
         }
     }
 
+    private func detectActiveHomeComponent(using activeClient: DirectADBClient) async -> String {
+        let probes = [
+            "cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null | tail -n 1",
+            "dumpsys activity activities 2>/dev/null | grep -m1 -E 'mResumedActivity|mFocusedActivity' | grep -oE '[a-zA-Z0-9_.]+/[a-zA-Z0-9_.$]+' | head -n 1",
+            "dumpsys window windows 2>/dev/null | grep -m1 mCurrentFocus | grep -oE '[a-zA-Z0-9_.]+/[a-zA-Z0-9_.$]+' | head -n 1"
+        ]
+        for cmd in probes {
+            let out = (try? await activeClient.executeShell(cmd, timeout: 6)) ?? ""
+            let cleaned = out.trimmingCharacters(in: .whitespacesAndNewlines)
+            if cleaned.contains("/") && !cleaned.contains(" ") && !cleaned.hasPrefix("android/") {
+                return cleaned
+            }
+        }
+        return ""
+    }
+
     func setDefaultLauncher(component: String, disableDefaults: Bool) async -> (Bool, String) {
         guard let box = connectedBox else {
             return (false, "Hãy kết nối ADB trước khi đổi Launcher.")
         }
         let targetPkg = String(component.split(separator: "/").first ?? "")
-        var commands: [String] = []
-        if disableDefaults {
-            for pkg in Self.defaultLauncherPackages where pkg != targetPkg {
-                commands.append("pm disable-user --user 0 \(pkg)")
-            }
-        }
-        commands.append("cmd package set-home-activity \(component)")
 
         do {
             let activeClient: DirectADBClient
@@ -610,24 +679,58 @@ final class ADBService: ObservableObject {
                 activeClient = fresh
             }
 
-            var reportLines: [String] = []
-            var setHomeOK = false
-            for cmd in commands {
-                log(.command, "adb shell \(cmd)", command: cmd)
-                let out = (try? await activeClient.executeShell(cmd, timeout: 10)) ?? ""
-                let trimmed = out.trimmingCharacters(in: .whitespacesAndNewlines)
-                if cmd.hasPrefix("cmd package set-home-activity") {
-                    let failed = trimmed.localizedCaseInsensitiveContains("error") || trimmed.localizedCaseInsensitiveContains("exception") || trimmed.localizedCaseInsensitiveContains("unknown")
-                    setHomeOK = !failed
-                    reportLines.append("\(setHomeOK ? "✓" : "✗") \(cmd)" + (trimmed.isEmpty ? "" : " → \(trimmed)"))
-                } else {
-                    reportLines.append("• \(cmd)" + (trimmed.isEmpty ? "" : " → \(trimmed)"))
+            // Bước 1: Xác định chuẩn Launcher đang chạy hiện tại
+            let detectedBefore = await detectActiveHomeComponent(using: activeClient)
+            let detectedPkg = String(detectedBefore.split(separator: "/").first ?? "")
+            if !detectedBefore.isEmpty {
+                currentLauncher = detectedBefore
+            }
+
+            var toDisable: [String] = []
+            if disableDefaults {
+                if !detectedPkg.isEmpty && detectedPkg != targetPkg && detectedPkg != "android" && detectedPkg != "com.android.settings" {
+                    toDisable.append(detectedPkg)
+                }
+                for pkg in Self.defaultLauncherPackages where pkg != targetPkg && !toDisable.contains(pkg) {
+                    toDisable.append(pkg)
                 }
             }
-            if setHomeOK {
+
+            var reportLines: [String] = []
+            if !detectedBefore.isEmpty {
+                reportLines.append("Launcher gốc xác định được: \(detectedBefore)")
+            }
+
+            // Bước 2: Tắt launcher gốc đã xác định
+            for pkg in toDisable {
+                let cmd = "pm disable-user --user 0 \(pkg)"
+                log(.command, "adb shell \(cmd)", command: cmd)
+                let out = (try? await activeClient.executeShell(cmd, timeout: 8)) ?? ""
+                let trimmed = out.trimmingCharacters(in: .whitespacesAndNewlines)
+                reportLines.append("• \(cmd)" + (trimmed.isEmpty ? "" : " → \(trimmed)"))
+            }
+
+            // Bước 3: Đặt launcher mới làm Home mặc định
+            let setCmd = "cmd package set-home-activity \(component)"
+            log(.command, "adb shell \(setCmd)", command: setCmd)
+            let setOut = (try? await activeClient.executeShell(setCmd, timeout: 10)) ?? ""
+            let setTrimmed = setOut.trimmingCharacters(in: .whitespacesAndNewlines)
+            let setFailed = setTrimmed.localizedCaseInsensitiveContains("error") || setTrimmed.localizedCaseInsensitiveContains("exception") || setTrimmed.localizedCaseInsensitiveContains("unknown")
+            reportLines.append("\(setFailed ? "✗" : "✓") \(setCmd)" + (setTrimmed.isEmpty ? "" : " → \(setTrimmed)"))
+
+            // Bước 4: Kiểm tra xác nhận lại Launcher hiện tại sau khi đổi
+            let verifiedAfter = await detectActiveHomeComponent(using: activeClient)
+            if !verifiedAfter.isEmpty {
+                currentLauncher = verifiedAfter
+                reportLines.append("Kiểm tra sau khi đổi: \(verifiedAfter)")
+            } else if !setFailed {
                 currentLauncher = component
+            }
+
+            let ok = !setFailed
+            if ok {
                 log(.output, "Đã đặt Launcher mặc định: \(component)")
-                return (true, "Đã đặt Launcher mặc định: \(component)\n\n" + reportLines.joined(separator: "\n"))
+                return (true, "Đã xác định & chuyển sang \(component)\n\n" + reportLines.joined(separator: "\n"))
             }
             log(.error, "Đặt Launcher thất bại: \(component)")
             return (false, "Không đặt được Launcher \(component)\n\n" + reportLines.joined(separator: "\n"))
@@ -662,6 +765,206 @@ final class ADBService: ObservableObject {
             return (true, lines.joined(separator: "\n"))
         } catch {
             return (false, error.localizedDescription)
+        }
+    }
+
+    // MARK: - Nguồn & Khởi động Box (Mục 3)
+
+    func rebootBox() async -> (Bool, String) {
+        guard let _ = await runRawShell("reboot", recordHistory: false) else {
+            return (false, "Không gửi được lệnh khởi động lại. Hãy kiểm tra kết nối ADB.")
+        }
+        return (true, "Đã gửi lệnh khởi động lại (reboot) tới Android Box.")
+    }
+
+    func rebootRecovery() async -> (Bool, String) {
+        guard let _ = await runRawShell("reboot recovery", recordHistory: false) else {
+            return (false, "Không gửi được lệnh vào Recovery. Hãy kiểm tra kết nối ADB.")
+        }
+        return (true, "Đã gửi lệnh khởi động vào chế độ Recovery.")
+    }
+
+    func toggleScreenPower() async -> (Bool, String) {
+        guard let res = await runRawShell("input keyevent 26", recordHistory: false) else {
+            return (false, "Không gửi được phím nguồn tới Box.")
+        }
+        return (res.succeeded, res.succeeded ? "Đã gửi phím Tắt/Bật màn hình (KEYCODE_POWER)." : "Gửi phím nguồn thất bại.")
+    }
+
+    // MARK: - CleanYourTV (tùy biến cho Android TV Box)
+
+    func scanCleanYourTV() async -> (Bool, String) {
+        guard let box = connectedBox else {
+            return (false, "Hãy kết nối ADB trước khi quét CleanYourTV.")
+        }
+        isScanningCleanTV = true
+        defer { isScanningCleanTV = false }
+
+        // Danh sách mẫu gói rác / quảng cáo / theo dõi phổ biến trên Android TV & TV Box Trung Quốc (không động vào hệ thống lõi)
+        let rules: [(match: String, reason: String)] = [
+            ("com.kingroot.", "Dịch vụ KingRoot / trợ năng gây đọc YouTube"),
+            ("com.adups.", "Gói cập nhật / thu thập dữ liệu Adups"),
+            ("com.google.android.tvrecommendations", "Hàng gợi ý & quảng cáo màn hình chính"),
+            ("com.google.android.leanbacklauncher.recommendations", "Gợi ý nội dung Leanback"),
+            ("com.google.android.tungsten.setupwraith", "Trình hướng dẫn cài đặt thừa"),
+            ("com.google.android.feedback", "Gửi báo cáo phản hồi ẩn"),
+            ("com.google.android.partnersetup", "Cấu hình đối tác / telemetry"),
+            ("com.android.printspooler", "Dịch vụ in ấn không dùng trên TV Box"),
+            ("com.android.dreams.", "Bảo vệ màn hình mặc định ít dùng"),
+            ("com.droidlogic.appinstall", "Trình tự cài app rác (Amlogic)"),
+            ("com.oranth.tvlauncher", "Launcher gốc Oranth (TV)"),
+            ("com.oranth.launcher", "Launcher gốc Oranth"),
+            ("com.android.launcher", "Launcher Android mặc định"),
+            ("fota", "Dịch vụ OTA/FOTA chạy nền"),
+            ("telemetry", "Thu thập dữ liệu telemetry"),
+            ("analytics", "Phân tích / theo dõi hành vi"),
+            ("adservice", "Dịch vụ quảng cáo"),
+            ("screensaver", "Trình bảo vệ màn hình thừa")
+        ]
+        let protectedPrefixes = [
+            "android",
+            "com.android.settings",
+            "com.android.systemui",
+            "com.android.shell",
+            "com.android.webview",
+            "com.android.vending",
+            "com.google.android.gms",
+            "com.google.android.gsf",
+            "com.android.inputmethod",
+            "com.android.providers.",
+            "com.stv."
+        ]
+
+        do {
+            let activeClient: DirectADBClient
+            if let existing = client, existing.isConnected {
+                activeClient = existing
+            } else {
+                let fresh = try await makeClient(host: box.host, port: box.port, timeout: 10)
+                client = fresh
+                activeClient = fresh
+            }
+            let out = try await activeClient.executeShell("pm list packages -e", timeout: 12)
+            let enabledPkgs = out.components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { $0.hasPrefix("package:") }
+                .map { String($0.dropFirst(8)).trimmingCharacters(in: .whitespaces) }
+                .sorted()
+
+            var found: [CleanTVItem] = []
+            for pkg in enabledPkgs {
+                let lower = pkg.lowercased()
+                if protectedPrefixes.contains(where: { lower == $0 || lower.hasPrefix($0) }) {
+                    continue
+                }
+                if let hit = rules.first(where: { lower.contains($0.match) }) {
+                    found.append(CleanTVItem(packageName: pkg, reason: hit.reason, isSelected: true))
+                }
+            }
+            cleanTVItems = found
+            let msg = found.isEmpty
+                ? "Box này khá sạch, không phát hiện gói rác/quảng cáo nào khớp bộ lọc CleanYourTV."
+                : "Phát hiện \(found.count) gói có thể tắt an toàn (không xoá, khôi phục được 100%)."
+            log(.info, msg)
+            return (true, msg)
+        } catch {
+            let msg = "Lỗi quét CleanYourTV: \(error.localizedDescription)"
+            log(.error, msg)
+            return (false, msg)
+        }
+    }
+
+    func toggleCleanTVItem(_ pkg: String) {
+        if let idx = cleanTVItems.firstIndex(where: { $0.packageName == pkg }) {
+            cleanTVItems[idx].isSelected.toggle()
+        }
+    }
+
+    func setAllCleanTVSelected(_ value: Bool) {
+        for i in cleanTVItems.indices {
+            cleanTVItems[i].isSelected = value
+        }
+    }
+
+    func applyCleanYourTV() async -> (Bool, String) {
+        guard let box = connectedBox else {
+            return (false, "Hãy kết nối ADB trước.")
+        }
+        let targets = cleanTVItems.filter(\.isSelected).map(\.packageName)
+        guard !targets.isEmpty else {
+            return (false, "Hãy tích chọn ít nhất 1 gói cần tắt.")
+        }
+        isRunningCleanTV = true
+        defer { isRunningCleanTV = false }
+
+        do {
+            let activeClient: DirectADBClient
+            if let existing = client, existing.isConnected {
+                activeClient = existing
+            } else {
+                let fresh = try await makeClient(host: box.host, port: box.port, timeout: 10)
+                client = fresh
+                activeClient = fresh
+            }
+            var disabledNow: [String] = []
+            var lines: [String] = []
+            for pkg in targets {
+                let cmd = "pm disable-user --user 0 \(pkg)"
+                let out = (try? await activeClient.executeShell(cmd, timeout: 8)) ?? ""
+                let trimmed = out.trimmingCharacters(in: .whitespacesAndNewlines)
+                let ok = !trimmed.localizedCaseInsensitiveContains("error") && !trimmed.localizedCaseInsensitiveContains("exception")
+                if ok {
+                    disabledNow.append(pkg)
+                    lines.append("✓ Đã tắt: \(pkg)")
+                } else {
+                    lines.append("✗ Lỗi: \(pkg) (\(trimmed))")
+                }
+            }
+            let merged = Array(Set(lastDisabledCleanTVPackages + disabledNow)).sorted()
+            lastDisabledCleanTVPackages = merged
+            UserDefaults.standard.set(merged, forKey: "adbbox.cleantv.disabled.v1")
+            cleanTVItems.removeAll { disabledNow.contains($0.packageName) }
+            let summary = "Đã tắt \(disabledNow.count)/\(targets.count) gói theo chế độ CleanYourTV.\n\n" + lines.joined(separator: "\n")
+            log(.output, summary)
+            return (disabledNow.count > 0, summary)
+        } catch {
+            return (false, "Lỗi CleanYourTV: \(error.localizedDescription)")
+        }
+    }
+
+    func restoreCleanYourTV() async -> (Bool, String) {
+        guard let box = connectedBox else {
+            return (false, "Hãy kết nối ADB trước.")
+        }
+        let targets = lastDisabledCleanTVPackages
+        guard !targets.isEmpty else {
+            return (false, "Chưa có gói nào được tắt bởi CleanYourTV để khôi phục.")
+        }
+        isRunningCleanTV = true
+        defer { isRunningCleanTV = false }
+
+        do {
+            let activeClient: DirectADBClient
+            if let existing = client, existing.isConnected {
+                activeClient = existing
+            } else {
+                let fresh = try await makeClient(host: box.host, port: box.port, timeout: 10)
+                client = fresh
+                activeClient = fresh
+            }
+            var lines: [String] = []
+            for pkg in targets {
+                let out = (try? await activeClient.executeShell("pm enable \(pkg)", timeout: 8)) ?? ""
+                let trimmed = out.trimmingCharacters(in: .whitespacesAndNewlines)
+                lines.append("• pm enable \(pkg)" + (trimmed.isEmpty ? "" : " → \(trimmed)"))
+            }
+            lastDisabledCleanTVPackages = []
+            UserDefaults.standard.removeObject(forKey: "adbbox.cleantv.disabled.v1")
+            let msg = "Đã bật lại \(targets.count) gói CleanYourTV.\n\n" + lines.joined(separator: "\n")
+            log(.info, msg)
+            return (true, msg)
+        } catch {
+            return (false, "Lỗi khôi phục CleanYourTV: \(error.localizedDescription)")
         }
     }
 
